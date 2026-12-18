@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>latentlab — Encoder Observatory</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">latentlab</span>
+        <span id="run-name" class="run-pill">Loading…</span>
+      </div>
+
+      <nav class="seg-nav" role="tablist" aria-label="Workspace">
+        <button id="tab-hidden" type="button" class="seg-btn active" role="tab" aria-selected="true">Overview</button>
+        <button id="tab-flow" type="button" class="seg-btn" role="tab" aria-selected="false">Flow</button>
+        <button id="tab-explore" type="button" class="seg-btn" role="tab" aria-selected="false">Explore</button>
+        <button id="tab-training" type="button" class="seg-btn" role="tab" aria-selected="false">Training</button>
+        <button id="tab-compare" type="button" class="seg-btn" role="tab" aria-selected="false" hidden>Compare A vs B</button>
+      </nav>
+
+      <div class="topbar-spacer"></div>
+
+      <div class="topbar-actions">
+        <label id="active-run-wrap" class="field-inline" hidden>
+          <span class="field-label">Run</span>
+          <select id="active-run-select" aria-label="Active run"></select>
+        </label>
+        <label class="field-inline">
+          <span class="field-label">Step</span>
+          <select id="step-select" aria-label="Training step"></select>
+        </label>
+        <button id="btn-report" type="button" class="btn-icon" title="Generate diagnostic report & LLM prompt">
+          <span>Report</span>
+        </button>
+        <button id="btn-refresh" type="button" class="btn-icon" title="Reload steps from disk">
+          <span id="refresh-spinner" class="mini-spinner" hidden></span>
+          <span>Refresh</span>
+        </button>
+        <label class="live-pill" title="Auto-refresh every 3s during active training">
+          <input id="auto-poll" type="checkbox">
+          <span class="live-dot" id="live-dot"></span>
+          <span>Live</span>
+        </label>
+      </div>
+    </header>
+
+    <!-- WORKSPACE 1: OVERVIEW (CALM, PROGRESSIVE DISCLOSURE) -->
+    <main id="view-hidden" class="page-scroll">
+      <div class="container">
+        <!-- Calm 1-line diagnosis banner -->
+        <section id="diagnosis-banner" class="diagnosis-banner" hidden>
+          <div class="diagnosis-main">
+            <span class="diagnosis-badge" id="diagnosis-badge">Finding</span>
+            <div id="diagnosis-summary" class="diagnosis-summary"></div>
+          </div>
+          <button id="btn-toggle-findings" type="button" class="btn-link" hidden>All findings</button>
+        </section>
+        <div id="findings-drawer" class="findings-drawer" hidden></div>
+
+        <!-- Layer rail -->
+        <section class="rail-row">
+          <div class="rail-meta">
+            <span class="eyebrow">Encoder Depth</span>
+            <span id="hidden-subtitle" class="muted mono">—</span>
+          </div>
+          <div id="layer-rail" class="layer-rail" role="tablist" aria-label="Encoder layers"></div>
+        </section>
+
+        <!-- 4 focused KPI cards -->
+        <section id="layer-kpis" class="kpi-grid"></section>
+
+        <!-- Primary hero stage: 2 clean cards -->
+        <section class="hero-grid">
+          <article class="card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <h2 id="lens-title" class="card-title">Hidden Signal vs Final (Z)</h2>
+                <p id="lens-sub" class="card-sub">Variance in each layer invisible from the final projection</p>
+              </div>
+              <div class="card-controls">
+                <div class="lens-tabs" role="tablist" aria-label="Depth lens">
+                  <button type="button" class="lens-btn active" data-lens="hidden">Hidden</button>
+                  <button type="button" class="lens-btn" data-lens="probe">Probes</button>
+                  <button type="button" class="lens-btn" data-lens="robust">Readout σ</button>
+                  <button type="button" class="lens-btn" data-lens="factors">Factors</button>
+                  <button type="button" class="lens-btn" data-lens="geometry">Geometry</button>
+                  <button type="button" class="lens-btn" data-lens="gradients" id="btn-lens-gradients" hidden>Gradients</button>
+                  <button type="button" class="lens-btn" data-lens="sigreg">SIGReg CF</button>
+                  <button type="button" class="lens-btn" data-lens="spectrum">Spectrum</button>
+                </div>
+                <select id="probe-target" class="select-compact" aria-label="Probe target" hidden></select>
+                <div id="factor-selects" class="pair-selectors" hidden>
+                  <span class="field-label">Bg A</span>
+                  <select id="factor-a-sel" class="select-compact" aria-label="Background factor A"></select>
+                  <span class="field-label">Task B</span>
+                  <select id="factor-b-sel" class="select-compact" aria-label="Task factor B"></select>
+                </div>
+              </div>
+            </div>
+            <div id="lens-legend" class="chart-legend"></div>
+            <div class="canvas-stage">
+              <canvas id="chart-lens" class="chart-canvas"></canvas>
+              <div id="lens-loader" class="panel-loader" hidden>
+                <div class="orbital-spinner"></div>
+                <span id="lens-loader-text">Computing…</span>
+              </div>
+            </div>
+            <div id="lens-footnote" class="card-foot muted"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <h2 class="card-title">Unbiased CKA Similarity</h2>
+                <p class="card-sub">Click any cell to inspect directional retention &amp; distortion</p>
+              </div>
+            </div>
+            <div class="canvas-stage tall">
+              <canvas id="chart-cka" class="chart-canvas"></canvas>
+            </div>
+          </article>
+        </section>
+
+        <!-- Secondary details: Pair comparator + Collapsible block health -->
+        <section class="details-grid">
+          <article class="card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <h2 class="card-title">Pair Comparison</h2>
+                <p class="card-sub">Asymmetric linear retention &amp; neighborhood preservation</p>
+              </div>
+              <div class="pair-selectors">
+                <select id="cmp-a" class="select-compact" aria-label="Layer A"></select>
+                <span class="muted">→</span>
+                <select id="cmp-b" class="select-compact" aria-label="Layer B"></select>
+              </div>
+            </div>
+            <div class="relative-box">
+              <div id="pair-tiles" class="pair-tiles"></div>
+              <div id="pair-loader" class="panel-loader compact" hidden>
+                <div class="orbital-spinner sm"></div>
+                <span>Comparing layers…</span>
+              </div>
+            </div>
+          </article>
+
+          <details class="card accordion" open>
+            <summary class="accordion-summary">
+              <div>
+                <span class="card-title">Internal Block &amp; Token Health</span>
+                <span id="health-layer-name" class="mono accent-soft">—</span>
+              </div>
+              <span class="accordion-chevron" aria-hidden="true">▾</span>
+            </summary>
+            <div id="hook-health" class="health-list"></div>
+          </details>
+        </section>
+      </div>
+    </main>
+
+    <!-- WORKSPACE 1B: ARCHITECTURE & GRADIENT FLOW DAG -->
+    <main id="view-flow" class="explore-layout" hidden>
+      <section class="explore-stage-col">
+        <div class="explore-bar">
+          <div class="explore-bar-left">
+            <div class="lens-tabs" role="tablist" aria-label="Flow graph lens">
+              <button type="button" class="flow-lens-btn active" data-flens="gradients">Gradients</button>
+              <button type="button" class="flow-lens-btn" data-flens="geometry">Geometry</button>
+              <button type="button" class="flow-lens-btn" data-flens="information">Information</button>
+            </div>
+            <div id="flow-compare-wrap" class="flow-compare-wrap" hidden>
+              <div class="seg-mini" role="group" aria-label="Flow layout">
+                <button type="button" class="flow-split-btn active" data-split="single">Single</button>
+                <button type="button" class="flow-split-btn" data-split="dual">Compare 2</button>
+              </div>
+              <select id="flow-run-b" class="select-compact" aria-label="Second flow run" hidden></select>
+            </div>
+          </div>
+
+          <div class="explore-bar-right">
+            <div id="flow-legend" class="flow-legend"></div>
+          </div>
+        </div>
+
+        <div class="flow-stage-wrap">
+          <div id="flow-graphs-grid" class="flow-graphs-grid">
+            <section id="flow-panel-a" class="flow-panel">
+              <div class="flow-panel-head">
+                <div class="flow-panel-title">
+                  <span class="run-color-dot" id="flow-dot-a" style="background:#38bdf8"></span>
+                  <span id="flow-title-a" class="mono">—</span>
+                </div>
+                <div id="flow-chips-a" class="flow-chips"></div>
+              </div>
+              <div class="flow-svg-scroll">
+                <svg id="flow-svg-a" class="flow-svg" role="img" aria-label="Model architecture and gradient flow"></svg>
+              </div>
+            </section>
+
+            <section id="flow-panel-b" class="flow-panel" hidden>
+              <div class="flow-panel-head">
+                <div class="flow-panel-title">
+                  <span class="run-color-dot" id="flow-dot-b" style="background:#34d399"></span>
+                  <span id="flow-title-b" class="mono">—</span>
+                </div>
+                <div id="flow-chips-b" class="flow-chips"></div>
+              </div>
+              <div class="flow-svg-scroll">
+                <svg id="flow-svg-b" class="flow-svg" role="img" aria-label="Comparison model flow"></svg>
+              </div>
+            </section>
+          </div>
+
+          <div id="flow-step-dock" class="depth-dock" role="region" aria-label="Flow training step scrubber" hidden>
+            <button id="btn-play-flow" type="button" class="dock-play" title="Animate gradient flow across training steps">▶</button>
+            <input id="flow-step-slider" type="range" min="0" max="0" value="0" aria-label="Scrub training steps">
+            <div class="dock-meta">
+              <span id="flow-step-label" class="mono">step 0</span>
+              <span id="flow-step-count" class="muted mono">1/1</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspector">
+        <div class="inspector-top">
+          <div class="eyebrow">Block Flow Inspector</div>
+          <div id="flow-node-title" class="inspector-title mono">—</div>
+          <div id="flow-node-meta" class="muted mono" style="font-size:11px;margin-top:2px;">Click any block in the graph</div>
+        </div>
+
+        <div id="flow-grad-section" class="inspector-section" hidden>
+          <div class="flow-verdict-row">
+            <span class="section-label">Task vs Regularizer Gradient</span>
+            <span id="flow-verdict-pill" class="flow-verdict-pill">—</span>
+          </div>
+          <div class="dial-wrap">
+            <svg id="flow-vector-dial" class="vector-dial" role="img" aria-label="Task vs regularizer gradient angle"></svg>
+          </div>
+          <div id="flow-grad-rows" class="meta-table"></div>
+        </div>
+
+        <div id="flow-no-grad-hint" class="flow-hint-box" hidden>
+          <strong>No gradient conflict data logged</strong>
+          <p class="muted">Pass <code class="mono">losses_fn=lambda out: (L_task, λ*L_reg)</code> to <code class="mono">probe.log_step(...)</code> to inspect backward gradient wars &amp; penetration. Geometry and Information lenses are active now.</p>
+        </div>
+
+        <div id="flow-evo-section" class="inspector-section" hidden>
+          <div id="flow-spark-label" class="section-label">Block Evolution Across Steps</div>
+          <canvas id="chart-flow-spark" class="flow-spark-canvas"></canvas>
+        </div>
+
+        <div class="inspector-section">
+          <div class="section-label">Block Snapshot</div>
+          <div id="flow-geom-rows" class="meta-table"></div>
+        </div>
+
+        <div id="flow-anoms-wrap" class="inspector-section" hidden>
+          <div class="section-label">Active Findings on Block</div>
+          <div id="flow-anoms-list" class="flow-anoms-list"></div>
+        </div>
+
+        <div class="flow-actions">
+          <button id="btn-flow-to-overview" type="button" class="btn-icon">Open in Overview →</button>
+          <button id="btn-flow-to-explore" type="button" class="btn-icon">Scatter →</button>
+        </div>
+      </aside>
+    </main>
+
+    <!-- WORKSPACE 2: EXPLORE & DEPTH SCRUBBER (FULL-BLEED CANVAS) -->
+    <main id="view-explore" class="explore-layout" hidden>
+      <section class="explore-stage-col">
+        <div class="explore-bar">
+          <div class="explore-bar-left">
+            <label class="field-inline">
+              <span class="field-label">Color</span>
+              <select id="color-by" aria-label="Color points by"></select>
+            </label>
+            <div class="seg-mini" role="group" aria-label="Dimensions">
+              <button type="button" class="seg-mini-btn active" data-dims="2">2D</button>
+              <button type="button" class="seg-mini-btn" data-dims="3">3D</button>
+            </div>
+          </div>
+
+          <div class="explore-bar-right">
+            <span id="scatter-status" class="muted mono status-chip">—</span>
+            <div class="popover-anchor">
+              <button id="btn-proj-opts" type="button" class="btn-icon" aria-expanded="false">Options ▾</button>
+              <div id="proj-popover" class="popover" hidden>
+                <label class="pop-field">
+                  <span>Projection method</span>
+                  <select id="proj-method">
+                    <option value="pca">PCA (fast, deterministic)</option>
+                    <option value="tsne">t-SNE (local clusters)</option>
+                    <option value="umap">UMAP (manifold)</option>
+                  </select>
+                </label>
+                <label class="pop-check">
+                  <input id="proj-align" type="checkbox" checked>
+                  <span>Procrustes-align layers</span>
+                </label>
+                <label class="pop-check">
+                  <input id="proj-std" type="checkbox">
+                  <span>Standardize features</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="scatter-wrap">
+          <canvas id="viewer-canvas" aria-label="Aligned latent scatter"></canvas>
+
+          <!-- Animated projection loading overlay -->
+          <div id="scatter-loader" class="panel-loader" hidden>
+            <div class="orbital-spinner lg"></div>
+            <div class="loader-copy">
+              <div id="scatter-loader-title" class="loader-title">Computing projection…</div>
+              <div class="loader-sub">Projecting layers &amp; aligning geometry</div>
+            </div>
+          </div>
+
+          <!-- Legend pill top-left -->
+          <div id="scatter-legend" class="floating-legend" hidden></div>
+
+          <!-- Glassmorphic Depth Scrubber docked bottom-center -->
+          <div class="depth-dock" role="region" aria-label="Layer depth scrubber">
+            <button id="btn-play-depth" type="button" class="dock-play" title="Animate across layers (Space)">▶</button>
+            <input id="depth-slider" type="range" min="0" max="0" value="0" aria-label="Scrub encoder depth">
+            <div class="dock-meta">
+              <span id="depth-label" class="mono">—</span>
+              <span id="depth-count" class="muted mono">0/0</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspector">
+        <div class="inspector-top">
+          <div class="eyebrow">Sample Inspector</div>
+          <div id="sample-title" class="inspector-title">No sample selected</div>
+        </div>
+
+        <div id="sample-empty" class="empty-state">
+          <div class="empty-icon">◎</div>
+          <p>Click any point in the scatter to compare its neighbors in this layer against the final projection.</p>
+          <p class="muted">Tip: Use <kbd>←</kbd> <kbd>→</kbd> keys to step through layers.</p>
+        </div>
+
+        <div id="sample-content" class="sample-content" hidden>
+          <div id="sample-preview" class="sample-preview"></div>
+
+          <div id="sample-token-wrap" class="inspector-section" hidden>
+            <div class="section-label">Token / Spatial Norm Map</div>
+            <canvas id="chart-token-map" class="token-canvas"></canvas>
+          </div>
+
+          <div id="sample-neighbors-wrap" class="inspector-section relative-box" hidden>
+            <div class="section-label">
+              Neighbors: <span id="nb-layer-label" class="mono"></span> vs <span id="nb-ref-label" class="mono"></span>
+            </div>
+            <div id="nb-loader" class="panel-loader compact" hidden>
+              <div class="orbital-spinner sm"></div>
+              <span>Finding neighbors…</span>
+            </div>
+            <div class="nb-grid">
+              <div>
+                <div class="nb-head">Current layer</div>
+                <div id="nb-layer-list" class="nb-list"></div>
+              </div>
+              <div>
+                <div class="nb-head">Final ref</div>
+                <div id="nb-ref-list" class="nb-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- WORKSPACE 3: TRAINING EVOLUTION (STEP x DEPTH) -->
+    <main id="view-training" class="page-scroll" hidden>
+      <div class="container">
+        <section id="training-empty" class="card empty-card" hidden>
+          <div class="empty-icon">◷</div>
+          <h2 class="card-title">Single snapshot logged</h2>
+          <p class="muted">Call <code class="mono">probe.log_step(store, step=..., batch=canary_batch)</code> periodically during training to unlock step × depth evolution heatmaps and live monitoring.</p>
+        </section>
+
+        <section id="training-content" class="training-content">
+          <div class="rail-row">
+            <div class="rail-meta">
+              <span class="eyebrow">Training Dynamics</span>
+              <span id="training-subtitle" class="muted mono">—</span>
+            </div>
+            <label class="field-inline">
+              <span class="field-label">Metric</span>
+              <select id="evo-metric">
+                <option value="hidden_variance_fraction">Hidden variance vs Z</option>
+                <option value="effective_rank_ratio">Effective rank ratio</option>
+                <option value="intrinsic_dim_twonn">Intrinsic Dim (TwoNN)</option>
+                <option value="folding_ratio">Manifold Folding (Rank / ID)</option>
+                <option value="anisotropy_raw">Anisotropy (cone effect)</option>
+                <option value="centered_energy_fraction">Centered energy fraction (CEF)</option>
+                <option value="pre_bn_std_median">Pre-BN std (median)</option>
+                <option value="cka_to_ref">Unbiased CKA to final</option>
+                <option value="knn_overlap">kNN overlap with final</option>
+                <option value="alpha_req">Spectral decay α-ReQ</option>
+                <option value="residual_update_ratio">Residual update ||Δ||/||x||</option>
+                <option value="grad_cosine">Grad Conflict cos(∇Task, ∇Reg)</option>
+                <option value="log10_reg_to_task_ratio">Log₁₀(Reg / Task Grad Ratio)</option>
+                <option value="cancel_ratio">Gradient Cancellation Ratio</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="hero-grid">
+            <article class="card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-title">Step × Depth Heatmap</h2>
+                  <p class="card-sub">Click any row to jump directly to that training step</p>
+                </div>
+              </div>
+              <div class="canvas-stage tall">
+                <canvas id="chart-evolution" class="chart-canvas"></canvas>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-title">Logged Scalars &amp; Snapshots</h2>
+                  <p class="card-sub">Training metrics aligned with representation checkpoints</p>
+                </div>
+                <select id="evo-scalar" class="select-compact" aria-label="Training scalar"></select>
+              </div>
+              <div class="canvas-stage sm">
+                <canvas id="chart-scalars" class="chart-canvas"></canvas>
+              </div>
+              <div id="step-table" class="step-list"></div>
+            </article>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- WORKSPACE 4: MULTI-RUN REGULARIZER COMPARISON -->
+    <main id="view-compare" class="page-scroll" hidden>
+      <div class="container">
+        <!-- Prominent editable comparison header + N-run pill strip -->
+        <section class="cmp-header-card">
+          <div class="cmp-title-row">
+            <span class="eyebrow">Benchmark</span>
+            <input id="cmp-title-input" class="cmp-title-input" type="text" placeholder="Add comparison title…" aria-label="Comparison title">
+            <span id="cmp-samples-meta" class="muted mono"></span>
+          </div>
+          <div id="cmp-runs-strip" class="cmp-runs-strip"></div>
+        </section>
+
+        <!-- Compact side-by-side leaderboard across all N runs -->
+        <section class="card table-card">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 class="card-title">Regularizer Leaderboard</h2>
+              <p class="card-sub">Final representation &amp; internal backbone averages (best value per column highlighted)</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="lb-table">
+              <thead>
+                <tr>
+                  <th>Run</th>
+                  <th>Model</th>
+                  <th class="num">Eff. Rank (Z)</th>
+                  <th class="num">TwoNN ID</th>
+                  <th class="num">Internal Rank %</th>
+                  <th class="num">Off-Diag Corr ↓</th>
+                  <th class="num">SIGReg R_N ↓</th>
+                  <th class="num">|Kurtosis| ↓</th>
+                  <th class="num">Anisotropy ↓</th>
+                  <th class="num">α-ReQ</th>
+                  <th class="num">Max Hidden %</th>
+                  <th class="num col-grad" hidden>Min Grad Cos</th>
+                  <th class="num col-grad" hidden>Reg Penetr.</th>
+                </tr>
+              </thead>
+              <tbody id="cmp-leaderboard-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="hero-grid">
+          <article class="card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <h2 id="cmp-lens-title" class="card-title">Effective Rank Across Depth</h2>
+                <p id="cmp-lens-sub" class="card-sub">All visible runs overlaid across encoder layers</p>
+              </div>
+              <div class="card-controls">
+                <div class="lens-tabs" role="tablist" aria-label="Compare lens">
+                  <button type="button" class="cmp-lens-btn active" data-clens="rank">Rank</button>
+                  <button type="button" class="cmp-lens-btn" data-clens="twonn">TwoNN ID</button>
+                  <button type="button" class="cmp-lens-btn" data-clens="corr">Decorrel.</button>
+                  <button type="button" class="cmp-lens-btn" data-clens="sigreg">SIGReg CF</button>
+                  <button type="button" class="cmp-lens-btn" data-clens="probes">Probes</button>
+                  <button type="button" class="cmp-lens-btn" data-clens="robust">Readout σ</button>
+                  <button type="button" class="cmp-lens-btn" data-clens="factors">Factors</button>
+                  <button type="button" class="cmp-lens-btn" data-clens="gradients" id="btn-cmp-lens-gradients" hidden>Gradients</button>
+                  <button type="button" class="cmp-lens-btn" data-clens="spectrum">Spectrum</button>
+                </div>
+                <select id="cmp-probe-target" class="select-compact" aria-label="Compare probe target" hidden></select>
+                <div id="cmp-factor-selects" class="pair-selectors" hidden>
+                  <span class="field-label">Bg A</span>
+                  <select id="cmp-factor-a" class="select-compact" aria-label="Compare background A"></select>
+                  <span class="field-label">Task B</span>
+                  <select id="cmp-factor-b" class="select-compact" aria-label="Compare task B"></select>
+                </div>
+              </div>
+            </div>
+            <div id="cmp-legend" class="chart-legend"></div>
+            <div class="canvas-stage">
+              <canvas id="chart-cmp-lens" class="chart-canvas"></canvas>
+              <div id="cmp-loader" class="panel-loader" hidden>
+                <div class="orbital-spinner"></div>
+                <span id="cmp-loader-text">Comparing runs…</span>
+              </div>
+            </div>
+            <div id="cmp-footnote" class="card-foot muted"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <h2 class="card-title">Head-to-Head Pair</h2>
+                <p id="cmp-cka-sub" class="card-sub">Cross-Run Unbiased CKA &amp; directional retention</p>
+              </div>
+              <div class="pair-selectors">
+                <select id="cmp-pair-a" class="select-compact" aria-label="Head-to-head Run X"></select>
+                <span class="muted">vs</span>
+                <select id="cmp-pair-b" class="select-compact" aria-label="Head-to-head Run Y"></select>
+              </div>
+            </div>
+            <div class="canvas-stage">
+              <canvas id="chart-cmp-cka" class="chart-canvas"></canvas>
+            </div>
+            <div id="cmp-pair-strip" class="pair-mini-strip"></div>
+            <div id="cmp-pair-verdict" class="card-foot muted"></div>
+          </article>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="report-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="report-modal-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="report-modal-title" class="card-title">Diagnostic Report &amp; LLM Prompt</h2>
+          <p class="card-sub">Evidence-based findings, trade-offs, and ready-to-paste context for proposing next experiments</p>
+        </div>
+        <button id="btn-report-close" type="button" class="btn-icon" aria-label="Close report">✕</button>
+      </div>
+      <div class="modal-toolbar">
+        <label class="field-inline">
+          <span class="field-label">Probe target</span>
+          <select id="report-probe-target" class="select-compact"></select>
+        </label>
+        <div class="modal-actions">
+          <button id="btn-report-copy" type="button" class="btn-icon">Copy Markdown</button>
+          <button id="btn-report-dl-md" type="button" class="btn-icon">Download .md</button>
+          <button id="btn-report-dl-json" type="button" class="btn-icon">Download .json</button>
+        </div>
+      </div>
+      <div class="modal-body relative-box">
+        <pre id="report-preview" class="report-pre mono">Generating report…</pre>
+        <div id="report-loader" class="panel-loader" hidden>
+          <div class="orbital-spinner"></div>
+          <span>Building diagnostic report…</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="tooltip" class="tooltip" hidden></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

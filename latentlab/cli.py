@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+
+
+def _parse_labeled_run(spec: str) -> tuple[str | None, Path]:
+    """Parse either 'Label=path/to/run' or plain 'path/to/run'."""
+    if "=" in spec:
+        label, raw_path = spec.split("=", 1)
+        if label.strip() and raw_path.strip():
+            return label.strip(), Path(raw_path.strip()).expanduser()
+    return None, Path(spec).expanduser()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="latentlab",
+        description="Universal representation observatory for inspecting and comparing encoders.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser(
+        "serve",
+        help="Start the local observatory web UI for one or multiple RunStore directories.",
+    )
+    p_serve.add_argument(
+        "--run",
+        type=Path,
+        default=None,
+        help="Primary RunStore directory (or use --runs for N-way comparison).",
+    )
+    p_serve.add_argument(
+        "--compare",
+        nargs="+",
+        default=None,
+        help="One or more comparison RunStores (supports 'Label=path' or plain path).",
+    )
+    p_serve.add_argument(
+        "--runs",
+        nargs="+",
+        default=None,
+        help="Two or more RunStores to compare side-by-side (e.g. 'Baseline=./r0' 'SIGReg=./r1' 'SVReg=./r2').",
+    )
+    p_serve.add_argument("--title", default=None, help="Comparison / session title.")
+    p_serve.add_argument("--label-a", dest="label_a", default=None, help="Display label for --run.")
+    p_serve.add_argument("--label-b", dest="label_b", default=None, help="Display label for first --compare run.")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--open", action="store_true", help="Open the browser automatically.")
+
+    p_demo = sub.add_parser(
+        "demo",
+        help="Train compact PyTorch demo encoder(s) and log representation snapshots.",
+    )
+    p_demo.add_argument(
+        "--output",
+        type=Path,
+        default=Path("./latentlab_demo_run"),
+        help="Directory to write demo RunStore(s).",
+    )
+    p_demo.add_argument("--samples", type=int, default=180)
+    p_demo.add_argument("--steps", type=int, default=80)
+    p_demo.add_argument("--log-every", type=int, default=20)
+    p_demo.add_argument(
+        "--compare-regularizer",
+        action="store_true",
+        help="Train a 4-way regularizer benchmark (Baseline vs SIGReg vs SVReg vs VICReg).",
+    )
+    p_demo.add_argument(
+        "--paper-trap",
+        action="store_true",
+        help="Reproduce Chen (2026) arXiv:2612.26987: slow background A vs task B (LeJEPA+SIGReg vs SVReg vs Fixed-Target Thm 6).",
+    )
+    p_demo.add_argument(
+        "--grad-war",
+        action="store_true",
+        help="Branched JEPA demo contrasting Balanced, Cosmetic Regularizer, and Active Gradient War regimes.",
+    )
+    p_demo.add_argument("--serve", action="store_true", help="Launch the web UI after creating the demo.")
+    p_demo.add_argument("--host", default="127.0.0.1")
+    p_demo.add_argument("--port", type=int, default=8765)
+
+    p_report = sub.add_parser(
+        "report",
+        help="Generate an evidence-based diagnostic report (Markdown or JSON) for 1 or N RunStores.",
+    )
+    p_report.add_argument("--run", type=Path, default=None, help="Single RunStore directory.")
+    p_report.add_argument(
+        "--runs",
+        nargs="+",
+        default=None,
+        help="Multiple RunStores ('Label=path' or plain path).",
+    )
+    p_report.add_argument("--title", default=None, help="Report title.")
+    p_report.add_argument("--probe-target", dest="probe_target", default=None, help="Metadata column for linear probe.")
+    p_report.add_argument("--format", choices=("md", "json"), default="md")
+    p_report.add_argument("--output", type=Path, default=None, help="Write report to file (stdout if omitted).")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "serve":
+        from latentlab.server import serve
+        from latentlab.store import RunStore
+
+        if args.runs:
+            named_runs: list[tuple[str, RunStore]] = []
+            for spec in args.runs:
+                lbl, path = _parse_labeled_run(spec)
+                if not (path / "run.json").exists():
+                    print(f"error: no run.json found in {path}", file=sys.stderr)
+                    return 1
+                st = RunStore(path)
+                meta = st.read_meta()
+                named_runs.append((lbl or meta.get("name", path.name), st))
+            serve(runs=named_runs, title=args.title, host=args.host, port=args.port, open_browser=args.open)
+            return 0
+
+        if args.run is None:
+            print("error: provide --run <dir> or --runs <label=dir ...>", file=sys.stderr)
+            return 1
+        run_path = Path(args.run).expanduser()
+        if not (run_path / "run.json").exists():
+            print(f"error: no run.json found in {run_path}", file=sys.stderr)
+            return 1
+
+        if args.compare:
+            st0 = RunStore(run_path)
+            m0 = st0.read_meta()
+            named_runs = [(args.label_a or m0.get("name", run_path.name), st0)]
+            for idx, spec in enumerate(args.compare):
+                lbl, path = _parse_labeled_run(spec)
+                if not (path / "run.json").exists():
+                    print(f"error: no run.json found in {path}", file=sys.stderr)
+                    return 1
+                st = RunStore(path)
+                m = st.read_meta()
+                if lbl is None and idx == 0 and args.label_b:
+                    lbl = args.label_b
+                named_runs.append((lbl or m.get("name", path.name), st))
+            serve(runs=named_runs, title=args.title, host=args.host, port=args.port, open_browser=args.open)
+            return 0
+
+        serve(
+            run_path,
+            title=args.title,
+            label_a=args.label_a,
+            host=args.host,
+            port=args.port,
+            open_browser=args.open,
+        )
+        return 0
+
+    if args.command == "demo":
+        if args.grad_war:
+            from latentlab.demo import run_gradient_war_demo
+            from latentlab.server import serve
+
+            stores = run_gradient_war_demo(
+                args.output,
+                num_samples=args.samples,
+                steps=args.steps,
+                log_every=args.log_every,
+            )
+            for label, st in stores.items():
+                print(f"  {label:24s} -> {st.root}")
+            if args.serve:
+                serve(
+                    runs=stores,
+                    title="Gradient War Observatory: Balanced vs Cosmetic vs Active Conflict",
+                    host=args.host,
+                    port=args.port,
+                )
+            return 0
+
+        if args.paper_trap:
+            from latentlab.demo import run_paper_trap_demo
+            from latentlab.server import serve
+
+            stores = run_paper_trap_demo(
+                args.output,
+                num_samples=args.samples,
+                steps=args.steps,
+                log_every=args.log_every,
+            )
+            for label, st in stores.items():
+                print(f"  {label:22s} -> {st.root}")
+            if args.serve:
+                serve(
+                    runs=stores,
+                    title="Chen (2026) Background Trap: LeJEPA+SIGReg vs SVReg vs Fixed-Target",
+                    host=args.host,
+                    port=args.port,
+                )
+            return 0
+
+        if args.compare_regularizer:
+            from latentlab.demo import run_regularizer_benchmark
+            from latentlab.server import serve
+
+            stores = run_regularizer_benchmark(
+                args.output,
+                num_samples=args.samples,
+                steps=args.steps,
+                log_every=args.log_every,
+            )
+            for label, st in stores.items():
+                print(f"  {label:14s} -> {st.root}")
+            if args.serve:
+                serve(
+                    runs=stores,
+                    title="Regularizer Benchmark: Baseline vs SIGReg vs SVReg vs VICReg",
+                    host=args.host,
+                    port=args.port,
+                )
+            return 0
+
+        from latentlab.demo import run_demo
+        from latentlab.server import serve
+
+        store = run_demo(
+            args.output,
+            num_samples=args.samples,
+            steps=args.steps,
+            log_every=args.log_every,
+        )
+        print(f"Demo run written to {store.root} (steps: {store.list_steps()})")
+        if args.serve:
+            serve(store, host=args.host, port=args.port)
+        return 0
+
+    if args.command == "report":
+        import json
+        from latentlab.report import ReportRunInput, build_report
+        from latentlab.store import RunStore
+
+        entries: list[ReportRunInput] = []
+        if args.runs:
+            for idx, spec in enumerate(args.runs):
+                lbl, path = _parse_labeled_run(spec)
+                if not (path / "run.json").exists():
+                    print(f"error: no run.json found in {path}", file=sys.stderr)
+                    return 1
+                st = RunStore(path)
+                meta = st.read_meta()
+                entries.append(ReportRunInput(id=f"run_{idx}", label=lbl or meta.get("name", path.name), store=st))
+        elif args.run is not None:
+            if not (args.run / "run.json").exists():
+                print(f"error: no run.json found in {args.run}", file=sys.stderr)
+                return 1
+            st = RunStore(args.run)
+            meta = st.read_meta()
+            entries.append(ReportRunInput(id="run_0", label=meta.get("name", args.run.name), store=st))
+        else:
+            print("error: provide --run <dir> or --runs <label=dir ...>", file=sys.stderr)
+            return 1
+
+        report = build_report(entries, title=args.title, probe_target=args.probe_target)
+        text = json.dumps(report, indent=2) if args.format == "json" else report["markdown"]
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(text, encoding="utf-8")
+            print(f"Report written to {args.output}")
+        else:
+            print(text)
+        return 0
+
+    return 1
