@@ -11,6 +11,7 @@ from PIL import Image
 
 from latentlab.metrics import (
     detect_anomalies,
+    detect_group_column,
     directional_analysis,
     layer_geometry,
     neighborhood_preservation,
@@ -187,8 +188,14 @@ class RunStore:
         ref_layer: str | None = None,
         compute_directional: bool = True,
         knn_k: int = 10,
+        group_col: str | None = None,
     ) -> dict[str, Any]:
-        """Persist activations and precomputed hidden-signal diagnostics for a single step."""
+        """Persist activations and precomputed hidden-signal diagnostics for a single step.
+
+        ``group_col`` names the episode column in the sample metadata (auto-detected: episode,
+        episode_id, traj_id, ...). When present, the cross-validated Z<->L regressions keep whole
+        episodes inside one fold, so near-duplicate frames do not inflate R^2.
+        """
         step_id = int(step)
         order = list(layer_order) if layer_order is not None else list(activations.keys())
         if not order:
@@ -222,7 +229,14 @@ class RunStore:
             )
 
         ref = ref_layer if (ref_layer and ref_layer in matrices) else order[-1]
-        geometry = {layer: layer_geometry(matrices[layer]) for layer in order}
+        metadata = meta.get("metadata") or {}
+        g_col = detect_group_column(metadata, group_col)
+        groups = metadata.get(g_col) if g_col else None
+        if groups is not None and len(groups) != n_samples:
+            groups, g_col = None, None
+        geometry = {
+            layer: layer_geometry(matrices[layer], groups=groups) for layer in order
+        }
         cka = unbiased_cka_matrix(order, matrices)
         ref_idx = order.index(ref)
         cka_to_ref = [cka[i][ref_idx] for i in range(len(order))]
@@ -252,7 +266,7 @@ class RunStore:
                     }
                     per_sample_distortion[layer] = [0.0] * n_samples
                 else:
-                    d_res = directional_analysis(matrices[layer], ref_mat)
+                    d_res = directional_analysis(matrices[layer], ref_mat, groups=groups)
                     per_sample_hidden[layer] = d_res.pop("per_sample_hidden_error")
                     directional[layer] = d_res
 
@@ -375,6 +389,7 @@ class RunStore:
             "layers": order,
             "layer_keys": {name: f"layer_{i}" for i, name in enumerate(order)},
             "ref_layer": ref,
+            "cv_group_col": g_col,
             "scalars": {str(k): _to_json_value(v) for k, v in (scalars or {}).items()},
             "geometry": geometry,
             "directional_vs_ref": directional,

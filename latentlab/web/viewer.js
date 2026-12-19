@@ -41,6 +41,7 @@ export function createViewer(
   const groups = {
     trajectories: new THREE.Group(),
     points: new THREE.Group(),
+    path: new THREE.Group(),
     selection: new THREE.Group(),
     current: new THREE.Group(),
   };
@@ -64,7 +65,23 @@ export function createViewer(
     pointerDown: false,
     pointerStart: { x: 0, y: 0 },
     hoverRow: null,
+    // Temporal path overlay: ordered rows (oldest -> current), trail length, dim the rest
+    path: { rows: [], trail: 15, dimOthers: true },
   };
+
+  // Round sprite for path markers (the base cloud keeps its square points)
+  const dotTexture = (() => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 64;
+    const g = c.getContext("2d");
+    g.fillStyle = "#ffffff";
+    g.beginPath();
+    g.arc(32, 32, 29, 0, Math.PI * 2);
+    g.fill();
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  })();
 
   let pointsObject = null;
   let selectedObject = null;
@@ -253,6 +270,88 @@ export function createViewer(
     groups.current.add(currentObject);
   }
 
+  // Head = strong red; older frames fade towards a pale red and transparency.
+  const PATH_HEAD = new THREE.Color("#ff2d2d");
+  const PATH_TAIL = new THREE.Color("#ffb3a1");
+
+  function rebuildPath() {
+    clearGroup(groups.path);
+    const rows = state.path.rows || [];
+    if (pointsObject) {
+      pointsObject.material.opacity = rows.length && state.path.dimOthers ? 0.22 : 0.92;
+    }
+    if (!rows.length) return;
+    const n = rows.length;
+    const showAll = !Number.isFinite(state.path.trail) || state.path.trail <= 0;
+    const span = showAll ? Math.max(1, n - 1) : Math.max(1, state.path.trail);
+    const pos = [];
+    const col = [];
+    for (let i = 0; i < n; i++) {
+      const index = state.indexByRow.get(Number(rows[i]));
+      if (index === undefined) continue;
+      const age = n - 1 - i;
+      if (!showAll && age > span) continue;
+      const alpha = Math.max(0.15, 1 - 0.85 * (age / span));
+      const t = Math.min(1, age / span);
+      const c = PATH_HEAD.clone().lerp(PATH_TAIL, t);
+      pos.push(...state.worldPoints[index]);
+      col.push(c.r, c.g, c.b, alpha);
+    }
+    if (!pos.length) return;
+    const is3d = state.dims === 3;
+    const posAttr = () => new THREE.BufferAttribute(new Float32Array(pos), 3);
+    const colAttr = () => new THREE.BufferAttribute(new Float32Array(col), 4);
+
+    if (pos.length >= 6) {
+      const lineGeo = new THREE.BufferGeometry();
+      lineGeo.setAttribute("position", posAttr());
+      lineGeo.setAttribute("color", colAttr());
+      const line = new THREE.Line(
+        lineGeo,
+        new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false })
+      );
+      groups.path.add(line);
+    }
+    const dotGeo = new THREE.BufferGeometry();
+    dotGeo.setAttribute("position", posAttr());
+    dotGeo.setAttribute("color", colAttr());
+    groups.path.add(
+      new THREE.Points(
+        dotGeo,
+        new THREE.PointsMaterial({
+          size: is3d ? 0.045 : 7,
+          sizeAttenuation: is3d,
+          vertexColors: true,
+          map: dotTexture,
+          transparent: true,
+          alphaTest: 0.02,
+          depthWrite: false,
+        })
+      )
+    );
+    // Current frame: white halo + strong red core
+    const head = pos.slice(-3);
+    [["#ffffff", is3d ? 0.1 : 17, 0.95], ["#ff2d2d", is3d ? 0.075 : 12, 1]].forEach(([color, size, opacity]) => {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(head), 3));
+      groups.path.add(
+        new THREE.Points(
+          g,
+          new THREE.PointsMaterial({
+            color,
+            size,
+            sizeAttenuation: is3d,
+            map: dotTexture,
+            transparent: true,
+            opacity,
+            alphaTest: 0.02,
+            depthWrite: false,
+          })
+        )
+      );
+    });
+  }
+
   function rebuildTrajectories() {
     clearGroup(groups.trajectories);
     state.rawTrajectories.forEach((trajectory) => {
@@ -298,9 +397,22 @@ export function createViewer(
     state.colors = state.rows.map((_, index) => colors[index] || "#60a5fa");
     if (state.cameraDims !== state.dims) applyCamera(state.dims);
     rebuildPoints();
+    rebuildPath();
     rebuildSelection();
     rebuildCurrent();
     rebuildTrajectories();
+    render();
+  }
+
+  function setPath({ rows = [], trail = 15, dimOthers = true } = {}) {
+    state.path = { rows: Array.from(rows, Number), trail: Number(trail), dimOthers: !!dimOthers };
+    rebuildPath();
+    render();
+  }
+
+  function clearPath() {
+    state.path = { ...state.path, rows: [] };
+    rebuildPath();
     render();
   }
 
@@ -327,6 +439,7 @@ export function createViewer(
     state.bounds = computeBounds(state.rawPoints);
     state.worldPoints = state.rawPoints.map(normalizePoint);
     rebuildPoints();
+    rebuildPath();
     rebuildSelection();
     rebuildCurrent();
     rebuildTrajectories();
@@ -505,6 +618,8 @@ export function createViewer(
 
   return {
     setData,
+    setPath,
+    clearPath,
     setTrajectories,
     setSelection,
     setCurrent,
@@ -523,6 +638,8 @@ export function createViewer(
       if (state.controls) state.controls.dispose();
       clearGroup(groups.trajectories);
       clearGroup(groups.points);
+      clearGroup(groups.path);
+      dotTexture.dispose();
       clearGroup(groups.selection);
       clearGroup(groups.current);
       renderer.dispose();

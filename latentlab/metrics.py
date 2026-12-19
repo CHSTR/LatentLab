@@ -5,17 +5,40 @@ import math
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-from sklearn.metrics import balanced_accuracy_score, pairwise_distances
+from sklearn.metrics import pairwise_distances
 from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 
 
-def _has_variance(arr: np.ndarray, eps: float = 1e-12) -> bool:
-    """Return True if [N, D] matrix has strictly non-zero variance across samples."""
-    if arr.shape[0] < 2:
-        return False
+# Relative tolerance for "numerically constant" layers: total centered variance below
+# CONSTANT_REL_TOL * E[||x||^2] is float noise (e.g. a learned CLS token before attention).
+# Using one relative criterion everywhere keeps geometry, directional retention,
+# neighborhoods and probes consistent regardless of the activation scale.
+CONSTANT_REL_TOL = 1e-10
+CONSTANT_ABS_TOL = 1e-20
+
+
+def _variance_and_energy(arr: np.ndarray) -> tuple[float, float]:
+    """Return (E[||x - mu||^2], E[||x||^2]) for an [N, D] matrix."""
     centered = arr - arr.mean(axis=0, keepdims=True)
-    return float(np.mean(np.sum(centered * centered, axis=1))) > eps
+    var_total = float(np.mean(np.sum(centered * centered, axis=1)))
+    energy = float(np.mean(np.sum(arr * arr, axis=1)))
+    return var_total, energy
+
+
+def _is_constant(
+    arr: np.ndarray, *, rel_tol: float = CONSTANT_REL_TOL, abs_tol: float = CONSTANT_ABS_TOL
+) -> bool:
+    """True when all rows are numerically identical relative to their energy."""
+    if arr.shape[0] < 2:
+        return True
+    var_total, energy = _variance_and_energy(arr)
+    return var_total <= max(abs_tol, rel_tol * energy)
+
+
+def _has_variance(arr: np.ndarray, eps: float = CONSTANT_ABS_TOL) -> bool:
+    """Return True if [N, D] matrix has non-negligible variance across samples (relative criterion)."""
+    return not _is_constant(arr, abs_tol=eps)
 
 
 def _as_matrix(X: np.ndarray, name: str = "X") -> np.ndarray:
@@ -73,6 +96,35 @@ def _fit_power_law_alpha(eigenvalues: np.ndarray, eps: float = 1e-12) -> float |
     return float(-slope)
 
 
+def _entropy_effective_rank(eigenvalues: np.ndarray) -> float:
+    """exp(entropy) of the normalized eigenvalue distribution (same convention as layer_geometry)."""
+    total = float(eigenvalues.sum())
+    if total <= 0.0:
+        return 0.0
+    p = eigenvalues / total
+    p = p[p > 0.0]
+    return float(math.exp(float(-(p * np.log(p)).sum())))
+
+
+def _effective_rank_after_row_norm(arr: np.ndarray) -> float | None:
+    """Effective rank after LayerNorm-style per-sample standardization (no affine)."""
+    n, dim = arr.shape
+    if dim < 2 or n < 2:
+        return None
+    row_c = arr - arr.mean(axis=1, keepdims=True)
+    row_sd = np.sqrt(np.mean(row_c * row_c, axis=1, keepdims=True))
+    scale_ref = float(np.max(row_sd)) if row_sd.size else 0.0
+    if scale_ref <= 0.0:
+        return 0.0
+    safe = np.where(row_sd > 1e-12 * scale_ref, row_sd, 1.0)
+    normed = row_c / safe
+    if _is_constant(normed):
+        return 0.0
+    centered = normed - normed.mean(axis=0, keepdims=True)
+    sv = np.linalg.svd(centered, compute_uv=False)
+    return _entropy_effective_rank(np.clip(sv * sv / float(n), 0.0, None))
+
+
 def layer_geometry(
     X: np.ndarray,
     *,
@@ -80,8 +132,13 @@ def layer_geometry(
     eps: float = 1e-8,
     max_spectrum_bins: int = 256,
     include_gaussian_ref: bool = True,
+    groups: Sequence[Any] | np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Compute dimension-invariant geometry, spectrum, anisotropy, Gaussian null ref, and health warnings."""
+    """Compute dimension-invariant geometry, spectrum, anisotropy, Gaussian null ref, and health warnings.
+
+    With ``groups`` (episode ids), TwoNN excludes same-episode neighbors so folding is not an
+    artifact of consecutive near-duplicate frames.
+    """
     arr = _as_matrix(X)
     n, dim = arr.shape
     max_rank = max(0, min(n - 1, dim))
@@ -103,7 +160,8 @@ def layer_geometry(
     std_per_dim = np.sqrt(np.clip(var_per_dim, 0.0, None))
     trace = float(var_per_dim.sum())
     mean_variance = float(trace / dim)
-    zero_variance = bool(n < 2 or trace <= eps)
+    constant_tol = max(CONSTANT_ABS_TOL, CONSTANT_REL_TOL * total_energy)
+    zero_variance = bool(n < 2 or trace <= constant_tol)
 
     # Dimension-invariant centered energy fraction in [0, 1]:
     # trace(Cov) / E[||x||^2] == E[||x - mu||^2] / E[||x||^2]
@@ -117,8 +175,12 @@ def layer_geometry(
         )
     )
 
-    median_std = float(np.median(std_per_dim))
-    dead_thresh = max(median_std * 1e-4, 1e-6)
+    # Dead dimensions relative to the RMS per-dimension std (std below 1e-3 of it carries
+    # <1e-6 of the variance). The previous rule (1e-4 x median std, floor 1e-6) shrank with the
+    # median when most dims were near-dead (noise dims at 1e-5 escaped) and its absolute floor
+    # flagged every dim of correctly-scaled but tiny activations.
+    rms_std = math.sqrt(max(mean_variance, 0.0))
+    dead_thresh = max(1e-3 * rms_std, CONSTANT_ABS_TOL)
     dead_dim_fraction = 1.0 if zero_variance else float(np.mean(std_per_dim < dead_thresh))
 
     # Fast economy SVD: O(min(N, D)^2 * max(N, D)), avoids D x D allocation when N << D
@@ -130,7 +192,7 @@ def layer_geometry(
         eigenvalues = np.zeros(min(n, dim), dtype=np.float64)
 
     eig_sum = float(eigenvalues.sum())
-    if zero_variance or eig_sum <= eps:
+    if zero_variance or eig_sum <= constant_tol:
         zero_variance = True
         warnings.append("zero_variance")
         ratios = np.zeros_like(eigenvalues)
@@ -168,6 +230,12 @@ def layer_geometry(
             capacity = 0.0
         alpha_req = _fit_power_law_alpha(eigenvalues)
 
+    # Effective rank after per-sample standardization across features (LayerNorm without affine).
+    # In pre-LN residual streams a few massive-activation channels with per-sample magnitude can
+    # dominate the covariance (erank ~1) even though the next LayerNorm removes them; this
+    # variant measures the rank the next normalization actually "sees".
+    effective_rank_ln = _effective_rank_after_row_norm(arr) if not zero_variance else 0.0
+
     anisotropy_raw = _exact_anisotropy(arr)
     anisotropy_centered = None if zero_variance else _exact_anisotropy(centered)
 
@@ -204,11 +272,16 @@ def layer_geometry(
 
     if zero_variance:
         sigreg = {"rn": None, "finite_n_floor": None, "cf_mae": None, "curve": None}
+        sigreg_rn_raw = None
         id_twonn = None
         folding_ratio = None
     else:
+        # Shape-only statistic (centered + global RMS scaling): anisotropy and non-Gaussianity.
         sigreg = sigreg_characteristic_stats(arr)
-        id_twonn = intrinsic_dim_twonn(arr)
+        # Raw statistic (no centering / scaling): what a SIGReg loss on these embeddings sees,
+        # so a mean offset or a global scale != 1 is penalized too.
+        sigreg_rn_raw = sigreg_characteristic_stats(arr, normalize=False)["rn"]
+        id_twonn = intrinsic_dim_twonn(arr, groups=groups)
         folding_ratio = (
             float(effective_rank / max(id_twonn, 0.5))
             if (id_twonn is not None and effective_rank > 0.0)
@@ -249,6 +322,7 @@ def layer_geometry(
         "centered_energy_fraction": centered_energy_fraction,
         "effective_rank": effective_rank,
         "effective_rank_ratio": effective_rank_ratio,
+        "effective_rank_ln": effective_rank_ln,
         "effective_rank_vs_gauss": er_vs_gauss,
         "stable_rank": stable_rank,
         "participation_ratio": participation_ratio,
@@ -263,10 +337,12 @@ def layer_geometry(
         "mean_abs_skew": mean_abs_skew,
         "mean_abs_excess_kurtosis": mean_abs_excess_kurtosis,
         "sigreg_rn": sigreg["rn"],
+        "sigreg_rn_raw": sigreg_rn_raw,
         "sigreg_floor": sigreg["finite_n_floor"],
         "sigreg_cf_mae": sigreg["cf_mae"],
         "sigreg_cf": sigreg["curve"],
         "intrinsic_dim_twonn": id_twonn,
+        "twonn_grouped": bool(groups is not None and len(groups) >= 2),
         "folding_ratio": folding_ratio,
         "gaussian_ref": gauss_ref,
         "norm_stats": {
@@ -363,11 +439,14 @@ def _cv_ridge_predict(
     alphas: Sequence[float] = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0),
     seed: int = 0,
     eps: float = 1e-12,
+    groups: Sequence[Any] | np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Fast SVD-based K-fold cross-validated multi-output Ridge regression.
+    """Nested-CV multi-output Ridge with per-dimension standardized targets.
 
-    Returns out-of-fold variance-weighted R^2, best relative alpha, and
-    per-sample normalized out-of-fold reconstruction error.
+    Each output channel is standardized to unit variance so R^2 averages components equally
+    instead of letting high-variance channels dominate (e.g. residual-stream outliers or mixed
+    physical units). The ridge alpha is chosen by an inner grouped CV inside each outer training
+    fold. With ``groups`` the folds keep whole episodes together.
     """
     x_arr = _as_matrix(X, "X")
     y_arr = _as_matrix(Y, "Y")
@@ -378,67 +457,45 @@ def _cv_ridge_predict(
         return {
             "r2": None,
             "best_alpha": None,
+            "per_dim_r2": [],
             "per_sample_error": [0.0] * n,
         }
 
     y_mean_all = y_arr.mean(axis=0, keepdims=True)
-    y_centered_all = y_arr - y_mean_all
-    sst = float(np.sum(y_centered_all * y_centered_all))
-    if sst <= eps:
+    y_std_all = y_arr.std(axis=0, keepdims=True)
+    active = y_std_all[0] > eps
+    if not bool(np.any(active)):
         return {
             "r2": 0.0,
             "best_alpha": None,
+            "per_dim_r2": [0.0] * int(y_arr.shape[1]),
             "per_sample_error": [0.0] * n,
         }
+    y_scaled = (y_arr - y_mean_all) / np.where(y_std_all > eps, y_std_all, 1.0)
+    y_fit = y_scaled[:, active]
+    sst = float(np.sum(y_fit * y_fit))
 
-    n_splits = max(2, min(int(folds), n))
-    splitter = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    codes = _group_codes(groups, n)
+    splits, _ = _cv_splits(n, folds, seed, groups=codes)
     alpha_list = [float(a) for a in alphas]
-    oof_preds = [np.zeros_like(y_arr, dtype=np.float64) for _ in alpha_list]
-
-    for tr_idx, va_idx in splitter.split(x_arr):
-        x_tr = x_arr[tr_idx]
-        y_tr = y_arr[tr_idx]
-        x_va = x_arr[va_idx]
-        xm = x_tr.mean(axis=0, keepdims=True)
-        ym = y_tr.mean(axis=0, keepdims=True)
-        x_tr_c = x_tr - xm
-        y_tr_c = y_tr - ym
-        x_va_c = x_va - xm
-
-        U, s, Vt = np.linalg.svd(x_tr_c, full_matrices=False)
-        if s.size == 0 or s[0] <= eps:
-            for idx_a in range(len(alpha_list)):
-                oof_preds[idx_a][va_idx] = ym
-            continue
-
-        # Scale penalty relative to top singular value squared so alpha is scale-invariant
-        s2 = s * s
-        scale = float(s2[0])
-        ut_y = U.T @ y_tr_c  # [r, dy]
-        x_va_v = x_va_c @ Vt.T  # [n_va, r]
-        for idx_a, alpha in enumerate(alpha_list):
-            filt = s / (s2 + alpha * scale)
-            oof_preds[idx_a][va_idx] = (x_va_v * filt[None, :]) @ ut_y + ym
-
-    best_r2 = -float("inf")
-    best_idx = 0
-    for idx_a, pred in enumerate(oof_preds):
-        residual = y_arr - pred
-        sse = float(np.sum(residual * residual))
-        r2 = 1.0 - sse / sst
-        if r2 > best_r2:
-            best_r2 = r2
-            best_idx = idx_a
-
-    best_pred = oof_preds[best_idx]
-    sample_err_sq = np.sum((y_arr - best_pred) ** 2, axis=1)
+    oof_pred, chosen = _nested_ridge_oof(
+        x_arr, y_fit, splits, alpha_list, _r2_score,
+        groups=codes, stratify=None, seed=seed, inner_folds=3,
+    )
+    r2 = float(_r2_score(y_fit, oof_pred))
+    per_dim_active = _r2_score_per_column(y_fit, oof_pred)
+    per_dim = [None] * int(y_arr.shape[1])
+    for local_j, dim_j in enumerate(np.flatnonzero(active)):
+        per_dim[int(dim_j)] = float(per_dim_active[local_j])
+    sample_err_sq = np.sum((y_fit - oof_pred) ** 2, axis=1)
     rms_target_var = math.sqrt(sst / float(n))
     per_sample_error = np.sqrt(np.clip(sample_err_sq, 0.0, None)) / max(rms_target_var, eps)
 
     return {
-        "r2": float(best_r2),
-        "best_alpha": float(alpha_list[best_idx]),
+        "r2": float(r2),
+        "best_alpha": float(chosen[0]) if chosen else None,
+        "alphas_chosen": chosen,
+        "per_dim_r2": per_dim,
         "per_sample_error": [float(v) for v in per_sample_error],
     }
 
@@ -449,11 +506,16 @@ def directional_analysis(
     *,
     folds: int = 5,
     seed: int = 0,
+    groups: Sequence[Any] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Asymmetric linear predictability between an internal layer and a reference (e.g. Z).
 
-    - r2_layer_to_ref: how much of Z is linearly predictable from L.
-    - r2_ref_to_layer: how much of L can be linearly reconstructed from Z.
+    Target dimensions are standardized per component and the ridge alpha uses nested CV, so
+    Hidden Variance is an equal-weight average of per-dimension reconstruction R^2 rather than a
+    variance-weighted score dominated by a few high-variance channels.
+
+    - r2_layer_to_ref: how much of Z (per-component average) is linearly predictable from L.
+    - r2_ref_to_layer: how much of L (per-component average) can be reconstructed from Z.
     - hidden_variance_fraction: 1 - clip(r2_ref_to_layer, 0, 1) — variance in L hidden from Z!
     - asymmetry: r2_layer_to_ref - r2_ref_to_layer (> 0 implies bottleneck / information loss).
     - per_sample_hidden_error: out-of-fold normalized error reconstructing L from Z per sample.
@@ -483,8 +545,8 @@ def directional_analysis(
             "per_sample_hidden_error": [1.0] * n,
         }
 
-    fwd = _cv_ridge_predict(x_arr, y_arr, folds=folds, seed=seed)
-    rev = _cv_ridge_predict(y_arr, x_arr, folds=folds, seed=seed)
+    fwd = _cv_ridge_predict(x_arr, y_arr, folds=folds, seed=seed, groups=groups)
+    rev = _cv_ridge_predict(y_arr, x_arr, folds=folds, seed=seed, groups=groups)
     r2_l2r = fwd["r2"]
     r2_r2l = rev["r2"]
     if r2_r2l is None:
@@ -522,12 +584,18 @@ def neighborhood_preservation(
     *,
     k: int = 10,
     metric: str = "cosine",
+    center: bool = True,
 ) -> dict[str, Any]:
     """Compare local neighborhoods between L and reference Z.
 
     Returns global kNN overlap, per-sample distortion (1 - overlap_i),
     Venna-Kaski Trustworthiness (detects false neighbors / collisions in Z),
     and Continuity (detects true neighbors from L torn apart in Z).
+
+    ``center=True`` subtracts each space's mean before measuring distances. With cosine
+    distance on uncentered activations, a large shared offset (a cone, anisotropy ~1)
+    compresses every similarity towards 1 and neighborhoods then ignore the variation
+    along the mean direction; Euclidean distances are unaffected by centering.
     """
     x_arr = _as_matrix(X_layer, "X_layer")
     y_arr = _as_matrix(X_ref, "X_ref")
@@ -539,12 +607,16 @@ def neighborhood_preservation(
         return {
             "k": 0,
             "metric": metric,
+            "centered": bool(center),
             "knn_overlap": None,
             "trustworthiness": None,
             "continuity": None,
             "zero_variance": not has_var,
             "per_sample_distortion": [0.0] * n,
         }
+    if center:
+        x_arr = x_arr - x_arr.mean(axis=0, keepdims=True)
+        y_arr = y_arr - y_arr.mean(axis=0, keepdims=True)
     eff_k = max(1, min(int(k), n - 2))
     dist_l = pairwise_distances(x_arr, metric=metric)
     dist_z = pairwise_distances(y_arr, metric=metric)
@@ -586,6 +658,7 @@ def neighborhood_preservation(
     return {
         "k": int(eff_k),
         "metric": metric,
+        "centered": bool(center),
         "knn_overlap": float(overlaps.mean()),
         "trustworthiness": trustworthiness,
         "continuity": continuity,
@@ -594,7 +667,7 @@ def neighborhood_preservation(
 
 
 def knn_neighbors(
-    X: np.ndarray, row_index: int, *, k: int = 10, metric: str = "cosine"
+    X: np.ndarray, row_index: int, *, k: int = 10, metric: str = "cosine", center: bool = True
 ) -> list[dict[str, Any]]:
     arr = _as_matrix(X)
     n = arr.shape[0]
@@ -602,6 +675,8 @@ def knn_neighbors(
         raise ValueError(f"row_index {row_index} out of range [0, {n})")
     if n < 2:
         return []
+    if center:
+        arr = arr - arr.mean(axis=0, keepdims=True)
     eff_k = max(1, min(int(k), n - 1))
     dists = pairwise_distances(arr[row_index : row_index + 1], arr, metric=metric)[0]
     dists[row_index] = np.inf
@@ -625,6 +700,256 @@ def _infer_probe_task(values: Sequence[Any] | np.ndarray) -> str:
     return "regression"
 
 
+def _group_codes(groups: Sequence[Any] | np.ndarray | None, n: int) -> np.ndarray | None:
+    if groups is None:
+        return None
+    arr = np.asarray(groups)
+    if arr.shape[0] != n:
+        raise ValueError(f"groups length {arr.shape[0]} != number of samples {n}")
+    _, codes = np.unique(arr.astype(str) if arr.dtype.kind == "O" else arr, return_inverse=True)
+    return codes.reshape(-1)
+
+
+def _group_kfold(codes: np.ndarray, n_splits: int, seed: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Shuffled, size-balanced group k-fold: every group lands in exactly one validation fold."""
+    n_groups = int(codes.max()) + 1
+    sizes = np.bincount(codes, minlength=n_groups)
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(n_groups)
+    order = order[np.argsort(-sizes[order], kind="stable")]  # largest first, random among ties
+    fold_of = np.empty(n_groups, dtype=np.int64)
+    load = np.zeros(n_splits, dtype=np.int64)
+    for g in order:
+        f = int(np.argmin(load))
+        fold_of[g] = f
+        load[f] += sizes[g]
+    sample_fold = fold_of[codes]
+    idx = np.arange(codes.shape[0])
+    return [(idx[sample_fold != f], idx[sample_fold == f]) for f in range(n_splits) if np.any(sample_fold == f)]
+
+
+def _cv_splits(
+    n: int,
+    folds: int,
+    seed: int,
+    *,
+    groups: np.ndarray | None = None,
+    stratify: np.ndarray | None = None,
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], bool]:
+    """K-fold splits; with ``groups`` (episode codes) no group is on both sides of a split.
+
+    Returns (splits, grouped). Frames of one episode are near-duplicates: a per-sample split puts
+    them in train and validation at once and inflates kNN scores far more than linear ones.
+    """
+    idx = np.arange(n)
+    if groups is not None:
+        n_groups = int(groups.max()) + 1 if groups.size else 0
+        if n_groups >= 2:
+            n_splits = max(2, min(int(folds), n_groups))
+            if stratify is not None:
+                try:
+                    from sklearn.model_selection import StratifiedGroupKFold
+
+                    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+                    splits = [(tr, va) for tr, va in sgkf.split(idx, stratify, groups) if va.size and tr.size]
+                    if len(splits) >= 2:
+                        return splits, True
+                except ValueError:
+                    pass
+            return _group_kfold(groups, n_splits, seed), True
+    if stratify is not None:
+        min_count = int(np.bincount(stratify).min())
+        if min_count >= 2:
+            n_splits = max(2, min(int(folds), min_count))
+            sk = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+            return list(sk.split(idx, stratify)), False
+    n_splits = max(2, min(int(folds), n))
+    return list(KFold(n_splits=n_splits, shuffle=True, random_state=seed).split(idx)), False
+
+
+def _ridge_fit_predict_all_alphas(
+    x_tr: np.ndarray, y_tr: np.ndarray, x_va: np.ndarray, alphas: Sequence[float]
+) -> list[np.ndarray]:
+    """Closed-form ridge for several (relative) alphas from one SVD; returns predictions on x_va."""
+    xm = x_tr.mean(axis=0, keepdims=True)
+    ym = y_tr.mean(axis=0, keepdims=True)
+    U, s, Vt = np.linalg.svd(x_tr - xm, full_matrices=False)
+    if s.size == 0 or s[0] <= 1e-12:
+        return [np.repeat(ym, x_va.shape[0], axis=0) for _ in alphas]
+    s2 = s * s
+    scale = float(s2[0])
+    ut_y = U.T @ (y_tr - ym)
+    x_va_v = (x_va - xm) @ Vt.T
+    return [(x_va_v * (s / (s2 + a * scale))[None, :]) @ ut_y + ym for a in alphas]
+
+
+def _nested_ridge_oof(
+    x: np.ndarray,
+    y: np.ndarray,
+    splits: list[tuple[np.ndarray, np.ndarray]],
+    alphas: Sequence[float],
+    score_fn: Any,
+    *,
+    groups: np.ndarray | None,
+    stratify: np.ndarray | None,
+    seed: int,
+    inner_folds: int = 3,
+) -> tuple[np.ndarray, list[float]]:
+    """Out-of-fold ridge predictions with alpha chosen by an inner CV on each training fold.
+
+    Picking alpha on the same out-of-fold predictions that are then reported is optimistic
+    (max over alphas of noisy scores); here the validation fold never influences its alpha.
+    ``score_fn(y_true, y_pred) -> float`` is maximized.
+    """
+    oof = np.zeros((x.shape[0], y.shape[1]), dtype=np.float64)
+    chosen: list[float] = []
+    for tr_idx, va_idx in splits:
+        x_tr, y_tr = x[tr_idx], y[tr_idx]
+        inner, _ = _cv_splits(
+            tr_idx.size,
+            inner_folds,
+            seed + 7,
+            groups=_group_codes(groups[tr_idx], tr_idx.size) if groups is not None else None,
+            stratify=(np.unique(stratify[tr_idx], return_inverse=True)[1] if stratify is not None else None),
+        )
+        inner_scores = np.zeros(len(alphas), dtype=np.float64)
+        inner_oof = [np.zeros_like(y_tr, dtype=np.float64) for _ in alphas]
+        for itr, iva in inner:
+            preds = _ridge_fit_predict_all_alphas(x_tr[itr], y_tr[itr], x_tr[iva], alphas)
+            for ia, pred in enumerate(preds):
+                inner_oof[ia][iva] = pred
+        covered = np.zeros(tr_idx.size, dtype=bool)
+        for _, iva in inner:
+            covered[iva] = True
+        for ia in range(len(alphas)):
+            inner_scores[ia] = score_fn(y_tr[covered], inner_oof[ia][covered])
+        best_a = float(alphas[int(np.argmax(inner_scores))])
+        chosen.append(best_a)
+        oof[va_idx] = _ridge_fit_predict_all_alphas(x_tr, y_tr, x[va_idx], [best_a])[0]
+    return oof, chosen
+
+
+def _r2_score(y: np.ndarray, pred: np.ndarray) -> float:
+    yc = y - y.mean(axis=0, keepdims=True)
+    sst = float(np.sum(yc * yc))
+    return 1.0 - float(np.sum((y - pred) ** 2)) / sst if sst > 1e-12 else 0.0
+
+
+def _r2_score_per_column(y: np.ndarray, pred: np.ndarray) -> list[float]:
+    """Per-output R^2 (columns with zero variance score 0.0)."""
+    yc = y - y.mean(axis=0, keepdims=True)
+    sst = np.sum(yc * yc, axis=0)
+    sse = np.sum((y - pred) ** 2, axis=0)
+    return [
+        float(1.0 - sse[j] / sst[j]) if sst[j] > 1e-12 else 0.0
+        for j in range(y.shape[1])
+    ]
+
+
+def paired_r2_difference(
+    errors_a: Sequence[float] | np.ndarray,
+    errors_b: Sequence[float] | np.ndarray,
+    target_ss: Sequence[float] | np.ndarray,
+    *,
+    groups: Sequence[Any] | np.ndarray | None = None,
+    n_boot: int = 400,
+    ci: float = 0.95,
+    seed: int = 0,
+) -> dict[str, float | None]:
+    """Paired cluster-bootstrap test for R^2(a) - R^2(b) from per-row squared errors.
+
+    Both probes are evaluated on the same rows; resampling whole episodes preserves the
+    pairing. ``target_ss`` is the per-row squared target norm used for the R^2 denominator.
+    """
+    ea = np.asarray(errors_a, dtype=np.float64).reshape(-1)
+    eb = np.asarray(errors_b, dtype=np.float64).reshape(-1)
+    ts = np.asarray(target_ss, dtype=np.float64).reshape(-1)
+    n = int(ea.size)
+    if n < 4 or eb.size != n or ts.size != n:
+        return {
+            "diff": None,
+            "ci_low": None,
+            "ci_high": None,
+            "p_value": None,
+            "r2_a": None,
+            "r2_b": None,
+            "n_boot": 0,
+        }
+    codes = _group_codes(groups, n)
+    sst = float(ts.sum())
+    if sst <= 1e-12:
+        return {
+            "diff": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "p_value": 1.0,
+            "r2_a": 0.0,
+            "r2_b": 0.0,
+            "n_boot": 0,
+        }
+    r2_a = 1.0 - float(ea.sum()) / sst
+    r2_b = 1.0 - float(eb.sum()) / sst
+    observed = r2_a - r2_b
+    rng = np.random.default_rng(seed)
+    n_boot = max(0, int(n_boot))
+    if n_boot == 0:
+        arr = np.array([], dtype=np.float64)
+    elif codes is not None:
+        n_groups = int(codes.max()) + 1
+        ea_g = np.bincount(codes, weights=ea, minlength=n_groups)
+        eb_g = np.bincount(codes, weights=eb, minlength=n_groups)
+        ts_g = np.bincount(codes, weights=ts, minlength=n_groups)
+        counts = rng.multinomial(
+            n_groups, np.full(n_groups, 1.0 / n_groups), size=n_boot,
+        )
+        sst_b = counts @ ts_g
+        valid = sst_b > 1e-12
+        arr = np.zeros(n_boot, dtype=np.float64)
+        arr[valid] = (counts[valid] @ (eb_g - ea_g)) / sst_b[valid]
+        arr = arr[valid]
+    else:
+        idx = rng.integers(0, n, size=(n_boot, n))
+        sst_b = ts[idx].sum(axis=1)
+        valid = sst_b > 1e-12
+        arr = np.zeros(n_boot, dtype=np.float64)
+        arr[valid] = (eb[idx[valid]] - ea[idx[valid]]).sum(axis=1) / sst_b[valid]
+        arr = arr[valid]
+    if arr.size < 4:
+        return {
+            "diff": float(observed),
+            "ci_low": None,
+            "ci_high": None,
+            "p_value": None,
+            "r2_a": float(r2_a),
+            "r2_b": float(r2_b),
+            "n_boot": int(arr.size),
+        }
+    alpha = max(0.0, min(0.5, (1.0 - float(ci)) * 0.5))
+    lo, hi = np.quantile(arr, [alpha, 1.0 - alpha])
+    p_le = float(np.mean(arr <= 0.0))
+    p_ge = float(np.mean(arr >= 0.0))
+    p_value = float(min(1.0, 2.0 * max(1.0 / (arr.size + 1), min(p_le, p_ge))))
+    return {
+        "diff": float(observed),
+        "ci_low": float(lo),
+        "ci_high": float(hi),
+        "p_value": p_value,
+        "r2_a": float(r2_a),
+        "r2_b": float(r2_b),
+        "n_boot": int(arr.size),
+    }
+
+
+def _bootstrap_indices(rng: np.random.Generator, n: int, groups: np.ndarray | None) -> np.ndarray:
+    """Plain bootstrap, or cluster bootstrap (resample whole episodes) when groups are given."""
+    if groups is None:
+        return rng.integers(0, n, size=n)
+    n_groups = int(groups.max()) + 1
+    members = [np.flatnonzero(groups == g) for g in range(n_groups)]
+    picked = rng.integers(0, n_groups, size=n_groups)
+    return np.concatenate([members[g] for g in picked])
+
+
 def probe_layer(
     X: np.ndarray,
     targets: Sequence[Any] | np.ndarray,
@@ -633,8 +958,19 @@ def probe_layer(
     folds: int = 5,
     seed: int = 0,
     n_boot: int = 120,
+    groups: Sequence[Any] | np.ndarray | None = None,
+    include_sample_errors: bool = False,
 ) -> dict[str, Any]:
-    """Cross-validated linear & kNN probe (supports 1D or multi-output [N, K] regression + bootstrap CI).
+    """Cross-validated linear & kNN probe (1D / multi-output regression or classification + CI).
+
+    - ``groups`` (episode / trajectory ids): folds keep whole episodes on one side, and the
+      bootstrap CI resamples episodes (frames of one episode are not independent samples).
+    - The ridge alpha is chosen by an inner CV inside each training fold (nested CV).
+    - Regression targets are standardized per output dimension before scoring, so each
+      component contributes equally to R^2 and mixed physical units (pixels, radians,
+      velocities) cannot let large-scale channels dominate. Per-component R^2 is reported.
+    - A classification target whose classes never appear in the training folds (e.g. probing
+      the episode id itself with an episode-grouped split) is reported as ill-posed, not as 0.
 
     Reports `knn_minus_linear` and `folded_information`: when kNN substantially beats linear Ridge
     on the same layer, information is present in the latent space but non-linearly folded.
@@ -643,8 +979,11 @@ def probe_layer(
     n = arr.shape[0]
     if len(targets) != n:
         raise ValueError(f"targets length {len(targets)} != X rows {n}")
+    codes = _group_codes(groups, n)
+    base = {"grouped": False, "n_groups": (int(codes.max()) + 1 if codes is not None else None)}
     if n < 6:
         return {
+            **base,
             "task": task,
             "linear_score": None,
             "knn_score": None,
@@ -656,6 +995,7 @@ def probe_layer(
     resolved = _infer_probe_task(targets) if task == "auto" else task
     if not _has_variance(arr):
         return {
+            **base,
             "task": resolved,
             "linear_score": 0.0,
             "knn_score": 0.0,
@@ -668,159 +1008,157 @@ def probe_layer(
     if resolved == "regression":
         y_raw = np.asarray(targets, dtype=np.float64)
         y = y_raw.reshape(n, 1) if y_raw.ndim == 1 else y_raw.reshape(n, -1)
-        if not np.isfinite(y).all():
-            return {
-                "task": "regression",
-                "linear_score": None,
-                "knn_score": None,
-                "knn_minus_linear": None,
-                "folded_information": False,
-                "metric": "r2",
-            }
-        y_c = y - y.mean(axis=0, keepdims=True)
-        sst = float(np.sum(y_c * y_c))
-        if sst <= 1e-12:
-            return {
-                "task": "regression",
-                "linear_score": 0.0,
-                "knn_score": 0.0,
-                "knn_minus_linear": 0.0,
-                "folded_information": False,
-                "metric": "r2",
-            }
-
-        # Standardize X globally only inside each fold for kNN; Ridge uses SVD-exact CV
-        n_splits = max(2, min(int(folds), n))
-        splitter = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
-        splits = list(splitter.split(arr))
-
-        alphas = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
-        oof_lin = [np.zeros_like(y, dtype=np.float64) for _ in alphas]
-        oof_knn = np.zeros_like(y, dtype=np.float64)
-        min_train = min(len(tr) for tr, _ in splits)
-        k_nn = max(1, min(15, max(5, min_train // 20), min_train - 1))
-
-        for tr_idx, va_idx in splits:
-            x_tr, x_va = arr[tr_idx], arr[va_idx]
-            y_tr = y[tr_idx]
-            xm = x_tr.mean(axis=0, keepdims=True)
-            ym = y_tr.mean(axis=0, keepdims=True)
-            x_tr_c = x_tr - xm
-            y_tr_c = y_tr - ym
-            x_va_c = x_va - xm
-
-            U, s, Vt = np.linalg.svd(x_tr_c, full_matrices=False)
-            if s.size > 0 and s[0] > 1e-12:
-                s2 = s * s
-                scale = float(s2[0])
-                ut_y = U.T @ y_tr_c
-                x_va_v = x_va_c @ Vt.T
-                for idx_a, alpha in enumerate(alphas):
-                    filt = s / (s2 + alpha * scale)
-                    oof_lin[idx_a][va_idx] = (x_va_v * filt[None, :]) @ ut_y + ym
-            else:
-                for idx_a in range(len(alphas)):
-                    oof_lin[idx_a][va_idx] = ym
-
-            # Distance-weighted kNN regressor on centered features (captures non-linearly folded manifolds)
-            knn = KNeighborsRegressor(n_neighbors=max(1, k_nn), weights="distance", metric="euclidean")
-            knn.fit(x_tr_c, y_tr)
-            oof_knn[va_idx] = knn.predict(x_va_c)
-
-        best_lin_idx = 0
-        best_lin_r2 = -float("inf")
-        for idx_a, pred in enumerate(oof_lin):
-            r2_a = 1.0 - float(np.sum((y - pred) ** 2)) / sst
-            if r2_a > best_lin_r2:
-                best_lin_r2 = r2_a
-                best_lin_idx = idx_a
-        best_pred = oof_lin[best_lin_idx]
-        knn_r2 = 1.0 - float(np.sum((y - oof_knn) ** 2)) / sst
-        gap = float(knn_r2 - best_lin_r2)
-
-        # Bootstrap 95% CIs on out-of-fold R^2 by resampling sample indices
-        lin_ci = _bootstrap_r2_ci(y, best_pred, n_boot=n_boot, seed=seed)
-        knn_ci = _bootstrap_r2_ci(y, oof_knn, n_boot=n_boot, seed=seed + 1)
-        return {
+        empty = {
+            **base,
             "task": "regression",
-            "target_dim": int(y.shape[1]),
-            "linear_score": float(best_lin_r2),
-            "knn_score": float(knn_r2),
-            "knn_minus_linear": gap,
-            "folded_information": bool(knn_r2 >= 0.35 and gap >= 0.10),
-            "linear_ci": lin_ci,
-            "knn_ci": knn_ci,
+            "linear_score": None,
+            "knn_score": None,
+            "knn_minus_linear": None,
+            "folded_information": False,
             "metric": "r2",
         }
+        if not np.isfinite(y).all():
+            return empty
+        y_mean = y.mean(axis=0, keepdims=True)
+        y_std = y.std(axis=0, keepdims=True)
+        active = (y_std[0] > 1e-12)
+        if not bool(np.any(active)):
+            return {**empty, "linear_score": 0.0, "knn_score": 0.0, "knn_minus_linear": 0.0}
+        y_scaled = (y - y_mean) / np.where(y_std > 1e-12, y_std, 1.0)
+        y_fit = y_scaled[:, active]
 
-    # Classification probe: multi-class one-hot CV Ridge + cosine kNN
+        splits, grouped = _cv_splits(n, folds, seed, groups=codes)
+        alphas = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
+        oof_lin, chosen = _nested_ridge_oof(
+            arr, y_fit, splits, alphas, _r2_score, groups=codes, stratify=None, seed=seed
+        )
+        oof_knn = np.zeros_like(y_fit, dtype=np.float64)
+        min_train = min(len(tr) for tr, _ in splits)
+        k_nn = max(1, min(15, max(5, min_train // 20), min_train - 1))
+        for tr_idx, va_idx in splits:
+            xm = arr[tr_idx].mean(axis=0, keepdims=True)
+            # Distance-weighted kNN on centered features (captures non-linearly folded manifolds)
+            knn = KNeighborsRegressor(n_neighbors=max(1, k_nn), weights="distance", metric="euclidean")
+            knn.fit(arr[tr_idx] - xm, y_fit[tr_idx])
+            oof_knn[va_idx] = knn.predict(arr[va_idx] - xm)
+
+        lin_r2 = _r2_score(y_fit, oof_lin)
+        knn_r2 = _r2_score(y_fit, oof_knn)
+        gap = float(knn_r2 - lin_r2)
+        boot_groups = codes if grouped else None
+        active_indices = np.flatnonzero(active)
+        per_dim_linear = [None] * int(y.shape[1])
+        per_dim_knn = [None] * int(y.shape[1])
+        for local_j, dim_j in enumerate(active_indices):
+            per_dim_linear[int(dim_j)] = _r2_score_per_column(
+                y_fit[:, local_j : local_j + 1], oof_lin[:, local_j : local_j + 1]
+            )[0]
+            per_dim_knn[int(dim_j)] = _r2_score_per_column(
+                y_fit[:, local_j : local_j + 1], oof_knn[:, local_j : local_j + 1]
+            )[0]
+        out = {
+            **base,
+            "grouped": bool(grouped),
+            "task": "regression",
+            "target_dim": int(y.shape[1]),
+            "active_target_dims": int(active_indices.size),
+            "linear_score": float(lin_r2),
+            "knn_score": float(knn_r2),
+            "knn_minus_linear": gap,
+            "per_dim_linear_r2": per_dim_linear,
+            "per_dim_knn_r2": per_dim_knn,
+            "folded_information": bool(knn_r2 >= 0.35 and gap >= 0.10),
+            "linear_ci": _bootstrap_r2_ci(y_fit, oof_lin, n_boot=n_boot, seed=seed, groups=boot_groups),
+            "knn_ci": _bootstrap_r2_ci(y_fit, oof_knn, n_boot=n_boot, seed=seed + 1, groups=boot_groups),
+            "alphas_chosen": chosen,
+            "metric": "r2",
+        }
+        if include_sample_errors:
+            out["sample_sq_error_linear"] = [
+                float(v) for v in np.sum((y_fit - oof_lin) ** 2, axis=1)
+            ]
+            out["sample_sq_error_knn"] = [
+                float(v) for v in np.sum((y_fit - oof_knn) ** 2, axis=1)
+            ]
+            out["target_ss_row"] = [float(v) for v in np.sum(y_fit * y_fit, axis=1)]
+        return out
+
+    # Classification probe: multi-class one-hot nested-CV Ridge + cosine kNN
     raw = np.asarray(targets)
-    classes, y_int = np.unique(raw, return_inverse=True)
+    classes, y_int = np.unique(raw.astype(str) if raw.dtype.kind == "O" else raw, return_inverse=True)
     if classes.size < 2:
         return {
+            **base,
             "task": "classification",
             "linear_score": None,
             "knn_score": None,
             "metric": "balanced_accuracy",
             "num_classes": int(classes.size),
         }
-    counts = np.bincount(y_int)
-    min_count = int(counts.min())
-    n_splits = max(2, min(int(folds), min_count))
-    if min_count < 2:
-        splitter = KFold(n_splits=max(2, min(int(folds), n)), shuffle=True, random_state=seed)
-        split_iter = list(splitter.split(arr))
-    else:
-        splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-        split_iter = list(splitter.split(arr, y_int))
+    splits, grouped = _cv_splits(n, folds, seed, groups=codes, stratify=y_int)
 
-    # One-hot Ridge classification (fast, SVD-exact, works smoothly for N << D)
+    # Classes absent from the training fold cannot be predicted by any probe.
+    unseen = np.zeros(n, dtype=bool)
+    for tr_idx, va_idx in splits:
+        unseen[va_idx] = ~np.isin(y_int[va_idx], np.unique(y_int[tr_idx]))
+    unseen_frac = float(unseen.mean())
+    if unseen_frac > 0.5:
+        return {
+            **base,
+            "grouped": bool(grouped),
+            "task": "classification",
+            "linear_score": None,
+            "knn_score": None,
+            "knn_minus_linear": None,
+            "folded_information": False,
+            "ill_posed": "classes_unseen_in_training_folds",
+            "unseen_class_fraction": unseen_frac,
+            "metric": "balanced_accuracy",
+            "num_classes": int(classes.size),
+        }
+
     one_hot = np.eye(classes.size, dtype=np.float64)[y_int]
     alphas = (1e-3, 1e-2, 1e-1, 1.0, 10.0)
-    oof_scores = [np.zeros((n, classes.size), dtype=np.float64) for _ in alphas]
-    oof_knn = np.zeros(n, dtype=np.int64)
-    k_nn = max(1, min(5, n - max(len(va) for _, va in split_iter) - 1))
 
-    for tr_idx, va_idx in split_iter:
-        x_tr, x_va = arr[tr_idx], arr[va_idx]
-        xm = x_tr.mean(axis=0, keepdims=True)
-        ym = one_hot[tr_idx].mean(axis=0, keepdims=True)
-        x_tr_c = x_tr - xm
-        y_tr_c = one_hot[tr_idx] - ym
-        x_va_c = x_va - xm
+    def _bacc_score(yt: np.ndarray, yp: np.ndarray) -> float:
+        return _balanced_accuracy(np.argmax(yt, axis=1), np.argmax(yp, axis=1))
 
-        U, s, Vt = np.linalg.svd(x_tr_c, full_matrices=False)
-        if s.size > 0 and s[0] > 1e-12:
-            s2 = s * s
-            scale = float(s2[0])
-            ut_y = U.T @ y_tr_c
-            x_va_v = x_va_c @ Vt.T
-            for idx_a, alpha in enumerate(alphas):
-                filt = s / (s2 + alpha * scale)
-                oof_scores[idx_a][va_idx] = (x_va_v * filt[None, :]) @ ut_y + ym
-        else:
-            for idx_a in range(len(alphas)):
-                oof_scores[idx_a][va_idx] = ym
-
-        knn = KNeighborsClassifier(n_neighbors=max(1, k_nn), metric="cosine")
-        knn.fit(x_tr, y_int[tr_idx])
-        oof_knn[va_idx] = knn.predict(x_va)
-
-    best_lin = max(
-        float(balanced_accuracy_score(y_int, np.argmax(pred, axis=1)))
-        for pred in oof_scores
+    oof_scores, chosen = _nested_ridge_oof(
+        arr, one_hot, splits, alphas, _bacc_score, groups=codes, stratify=y_int, seed=seed
     )
-    knn_acc = float(balanced_accuracy_score(y_int, oof_knn))
+    oof_knn = np.zeros(n, dtype=np.int64)
+    k_nn = max(1, min(5, n - max(len(va) for _, va in splits) - 1))
+    for tr_idx, va_idx in splits:
+        xm = arr[tr_idx].mean(axis=0, keepdims=True)
+        # Cosine kNN on features centered with the TRAINING mean: raw cosine inside a cone is
+        # dominated by the shared offset.
+        knn = KNeighborsClassifier(n_neighbors=max(1, min(k_nn, tr_idx.size)), metric="cosine")
+        knn.fit(arr[tr_idx] - xm, y_int[tr_idx])
+        oof_knn[va_idx] = knn.predict(arr[va_idx] - xm)
+
+    lin_pred = np.argmax(oof_scores, axis=1)
+    best_lin = _balanced_accuracy(y_int, lin_pred)
+    knn_acc = _balanced_accuracy(y_int, oof_knn)
     gap = float(knn_acc - best_lin)
-    return {
+    boot_groups = codes if grouped else None
+    out = {
+        **base,
+        "grouped": bool(grouped),
         "task": "classification",
         "linear_score": best_lin,
         "knn_score": knn_acc,
         "knn_minus_linear": gap,
         "folded_information": bool(knn_acc >= 0.45 and gap >= 0.10),
+        "linear_ci": _bootstrap_balanced_accuracy_ci(y_int, lin_pred, n_boot=n_boot, seed=seed, groups=boot_groups),
+        "knn_ci": _bootstrap_balanced_accuracy_ci(y_int, oof_knn, n_boot=n_boot, seed=seed + 1, groups=boot_groups),
+        "chance_level": float(1.0 / classes.size),
+        "alphas_chosen": chosen,
         "metric": "balanced_accuracy",
         "num_classes": int(classes.size),
     }
+    if unseen_frac > 0:
+        out["unseen_class_fraction"] = unseen_frac
+    return out
 
 
 def probe_by_depth(
@@ -831,13 +1169,19 @@ def probe_by_depth(
     task: str = "auto",
     folds: int = 5,
     seed: int = 0,
+    groups: Sequence[Any] | np.ndarray | None = None,
+    include_sample_errors: bool = False,
 ) -> dict[str, Any]:
     names = list(layer_names)
     resolved = _infer_probe_task(targets) if task == "auto" else task
     per_layer = {
-        name: probe_layer(matrices[name], targets, task=resolved, folds=folds, seed=seed)
+        name: probe_layer(
+            matrices[name], targets, task=resolved, folds=folds, seed=seed,
+            groups=groups, include_sample_errors=include_sample_errors,
+        )
         for name in names
     }
+    first_layer = per_layer[names[0]] if names else {}
     metric_name = next(
         (v["metric"] for v in per_layer.values() if v.get("metric")), None
     )
@@ -893,7 +1237,30 @@ def probe_by_depth(
         "final_knn_score": final_knn_score,
         "final_folding_gap": final_folding_gap,
         "drop_to_final": drop_to_final,
+        "grouped": bool(first_layer.get("grouped")),
+        "n_groups": first_layer.get("n_groups"),
+        "ill_posed": first_layer.get("ill_posed"),
     }
+
+
+_EMBEDDING_NAME_HINTS = ("embed", "patch", "stem", "pos_drop", "tokeniz", "conv_proj", "to_patch")
+
+
+def _is_embedding_layer(name: str, hook_stats: Mapping[str, Any] | None = None) -> bool:
+    """Patch/token embeddings sit before any attention: token similarity there is not smoothing."""
+    low = str(name).lower()
+    module_type = str((hook_stats or {}).get("module_type") or "").lower()
+    return any(h in low for h in _EMBEDDING_NAME_HINTS) or "embed" in module_type or "patch" in module_type
+
+
+def _token_count(hook_stats: Mapping[str, Any]) -> int | None:
+    n_tok = hook_stats.get("num_tokens")
+    if n_tok:
+        return int(n_tok)
+    grid = hook_stats.get("spatial_grid")
+    if grid and len(grid) == 2:
+        return int(grid[0]) * int(grid[1])
+    return None
 
 
 def detect_anomalies(
@@ -1080,16 +1447,36 @@ def detect_anomalies(
                 }
             )
         tok_cos = hs.get("token_cosine_mean")
-        if tok_cos is not None and tok_cos >= 0.85:
-            findings.append(
-                {
-                    "kind": "oversmoothing",
-                    "severity": "warn",
-                    "layers": [name],
-                    "title": f"Token over-smoothing (cos={tok_cos:.2f}) in '{name}'",
-                    "detail": "Spatial/sequence tokens within each sample are collapsing toward the same direction.",
-                }
-            )
+        if tok_cos is not None and tok_cos >= 0.85 and not _is_embedding_layer(name, hs):
+            # Raw token cosine is inflated by any shared offset (positional/bias terms, DC).
+            # Over-smoothing means nothing is left after removing the per-sample mean token.
+            resid_er = hs.get("token_residual_erank")
+            dc_frac = hs.get("token_dc_fraction")
+            n_tok = _token_count(hs)
+            er_thr = 8.0 if not n_tok else min(8.0, 0.5 * (float(n_tok) - 1.0))
+            dc_txt = f", DC={dc_frac * 100:.0f}%" if dc_frac is not None else ""
+            if resid_er is not None and resid_er >= er_thr:
+                findings.append(
+                    {
+                        "kind": "token_dc",
+                        "severity": "info",
+                        "layers": [name],
+                        "title": f"Shared token offset in '{name}' (raw cos={tok_cos:.2f}{dc_txt}, residual erank={resid_er:.1f})",
+                        "detail": "Tokens share a large common component but stay diverse after removing it: not over-smoothing. "
+                        "Attention logits may still be dominated by the shared part.",
+                    }
+                )
+            else:
+                er_txt = f", residual erank={resid_er:.1f}" if resid_er is not None else ""
+                findings.append(
+                    {
+                        "kind": "oversmoothing",
+                        "severity": "warn",
+                        "layers": [name],
+                        "title": f"Token over-smoothing (cos={tok_cos:.2f}{dc_txt}{er_txt}) in '{name}'",
+                        "detail": "Tokens within each sample converge to the same vector: little diversity remains after removing the per-sample mean token.",
+                    }
+                )
         upd = hs.get("residual_update_ratio")
         if upd is not None and upd < 0.02:
             findings.append(
@@ -1220,6 +1607,405 @@ def cross_run_unbiased_cka(
     return out
 
 
+# ==================== HELD-OUT PROCRUSTES RETRIEVAL ====================
+
+GROUP_COLUMN_CANDIDATES = (
+    "episode",
+    "episode_id",
+    "episode_idx",
+    "ep",
+    "ep_id",
+    "traj",
+    "traj_id",
+    "trajectory",
+    "trajectory_id",
+    "sequence",
+    "sequence_id",
+    "seq_id",
+    "video",
+    "video_id",
+    "clip_id",
+)
+
+
+def detect_group_column(
+    metadata: Mapping[str, Any] | None, preferred: str | None = None
+) -> str | None:
+    """Return the metadata column identifying episodes / trajectories, for leakage-free splits."""
+    if not metadata:
+        return None
+    if preferred:
+        return preferred if preferred in metadata else None
+    lower = {str(key).lower(): key for key in metadata}
+    for cand in GROUP_COLUMN_CANDIDATES:
+        if cand in lower:
+            return str(lower[cand])
+    return None
+
+
+def _as_state_matrix(states: Any, n: int) -> np.ndarray | None:
+    """Coerce a ground-truth state column (scalars or vectors per sample) into [N, S] floats."""
+    if states is None:
+        return None
+    try:
+        arr = np.asarray(states, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim == 0 or arr.shape[0] != n:
+        return None
+    arr = arr.reshape(n, -1)
+    if not np.isfinite(arr).all():
+        return None
+    return arr
+
+
+def _split_fit_test(
+    n: int, groups: Sequence[Any] | None, fit_fraction: float, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Random fit/test split. With groups, whole groups (episodes) stay on one side."""
+    target = int(round(n * float(fit_fraction)))
+    target = min(max(target, 2), n - 2)
+    if groups is not None:
+        _, inv = np.unique(np.asarray(groups), return_inverse=True)
+        n_groups = int(inv.max()) + 1 if inv.size else 0
+        if n_groups >= 2:
+            counts = np.bincount(inv, minlength=n_groups)
+            chosen: list[int] = []
+            total = 0
+            for gi in rng.permutation(n_groups):
+                if total >= target:
+                    break
+                chosen.append(int(gi))
+                total += int(counts[gi])
+            if n - total < 2 and len(chosen) > 1:
+                total -= int(counts[chosen.pop()])
+            fit_mask = np.isin(inv, np.asarray(chosen, dtype=np.int64))
+            n_fit = int(fit_mask.sum())
+            if 2 <= n_fit <= n - 2:
+                return np.flatnonzero(fit_mask), np.flatnonzero(~fit_mask), True
+    perm = rng.permutation(n)
+    return np.sort(perm[:target]), np.sort(perm[target:]), False
+
+
+def _pca_project(
+    X: np.ndarray, fit_idx: np.ndarray, test_idx: np.ndarray, k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Center with the fit split mean and project both splits on the top-k fit principal axes."""
+    fit = X[fit_idx]
+    mu = fit.mean(axis=0, keepdims=True)
+    fit_c = fit - mu
+    _, _, vt = np.linalg.svd(fit_c, full_matrices=False)
+    basis = vt[:k].T
+    return fit_c @ basis, (X[test_idx] - mu) @ basis
+
+
+def _row_normalize(X: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    return X / np.where(norms > 1e-12, norms, 1.0)
+
+
+def _ridge_map(A_fit: np.ndarray, B_fit: np.ndarray, A_test: np.ndarray) -> np.ndarray:
+    """General linear map A -> B (ridge, alpha chosen by inner CV on the fit split only)."""
+    alpha = _cv_ridge_predict(A_fit, B_fit, folds=5, seed=0).get("best_alpha") or 1e-2
+    xm = A_fit.mean(axis=0, keepdims=True)
+    ym = B_fit.mean(axis=0, keepdims=True)
+    u, s, vt = np.linalg.svd(A_fit - xm, full_matrices=False)
+    if s.size == 0 or s[0] <= 1e-12:
+        return np.repeat(ym, A_test.shape[0], axis=0)
+    filt = s / (s * s + float(alpha) * float(s[0] * s[0]))
+    weights = vt.T @ (filt[:, None] * (u.T @ (B_fit - ym)))
+    return (A_test - xm) @ weights + ym
+
+
+def _retrieval_stats(
+    queries: np.ndarray,
+    candidates: np.ndarray,
+    topk: Sequence[int],
+    states: np.ndarray | None = None,
+    group_ids: np.ndarray | None = None,
+) -> dict[str, float | None]:
+    """Row i of `queries` must retrieve row i of `candidates` (both row-normalized)."""
+    sims = queries @ candidates.T
+    true = np.diag(sims)
+    ranks = np.sum(sims > true[:, None], axis=1)  # 0 = correct match ranked first
+    out: dict[str, float | None] = {f"top{k}": float(np.mean(ranks < k)) for k in topk}
+    out["mrr"] = float(np.mean(1.0 / (ranks + 1.0)))
+    out["median_rank"] = float(np.median(ranks) + 1.0)
+    out["match_cos"] = float(np.mean(true))  # continuous; does not saturate like top-1
+    best = np.argmax(sims, axis=1)
+    if states is not None:
+        err = np.linalg.norm(states - states[best], axis=1)
+        dists = pairwise_distances(states)
+        m = dists.shape[0]
+        mean_pair = float(dists.sum() / max(m * (m - 1), 1))
+        out["state_err_top1"] = float(err.mean() / mean_pair) if mean_pair > 1e-12 else None
+    if group_ids is not None:
+        # Episode-level hit: the top-1 lands in the right episode (near-duplicate frames are
+        # legitimate distractors for exact top-1 in video data).
+        out["group_top1"] = float(np.mean(group_ids[best] == group_ids))
+        same = group_ids[:, None] == group_ids[None, :]
+        out["group_chance"] = float(np.mean(same.sum(axis=1) / same.shape[1]))
+    return out
+
+
+def _mean_std(values: Sequence[float | None]) -> tuple[float | None, float | None]:
+    vals = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    if not vals:
+        return None, None
+    return float(np.mean(vals)), float(np.std(vals))
+
+
+def _aggregate_retrieval(per_repeat: list[dict[str, float | None]]) -> dict[str, float | None]:
+    keys = sorted({key for rep in per_repeat for key in rep})
+    out: dict[str, float | None] = {}
+    for key in keys:
+        mean_v, std_v = _mean_std([rep.get(key) for rep in per_repeat])
+        out[key] = mean_v
+        out[f"{key}_std"] = std_v
+    return out
+
+
+def procrustes_retrieval(
+    X_a: np.ndarray,
+    X_b: np.ndarray,
+    *,
+    groups: Sequence[Any] | None = None,
+    states: Any = None,
+    fit_fraction: float = 0.7,
+    n_components: int | None = None,
+    topk: Sequence[int] = (1, 10),
+    n_repeats: int = 5,
+    seed: int = 0,
+    with_ridge: bool = True,
+    with_null: bool = True,
+) -> dict[str, Any]:
+    """Held-out retrieval after an orthogonal (Procrustes) alignment between two representations.
+
+    Both spaces describe the SAME N samples (two runs, two layers, or a model vs a frozen
+    reference). For each repeat:
+
+    1. Split samples into fit / test. Pass ``groups`` (episode ids) so whole episodes stay on
+       one side; with consecutive video frames a per-sample split leaks near-duplicates.
+    2. Center each space with the fit mean and project on its top-k fit principal axes.
+       By default ``k = min(d_a, d_b, n_fit // 4)``: an orthogonal map has ~k^2/2 parameters
+       and is undetermined outside the span of the fit samples.
+    3. Row-normalize, fit R = U V^T from SVD(A_fit^T B_fit), map the held-out rows and rank
+       all held-out candidates by cosine. Reports top-k, MRR and median rank in both directions.
+
+    Extras:
+    - ``match_cos``: mean cosine between a mapped query and its true partner. Continuous, so it
+      still separates runs when top-1 saturates at 1.0 (few, well-spread test samples).
+    - ``ridge``: same protocol with a general linear map (alpha by inner CV on the fit split).
+      ``isometry_gap_top1 = top1_ridge - top1`` (and ``isometry_gap_cos``) > ~0.15 means the
+      spaces are linearly related but not by a rotation: Procrustes is then the wrong map to
+      transfer latents (e.g. goals) between them.
+    - ``state_err_top1`` (if ``states`` is given): ground-truth state distance between each
+      query and its top-1 retrieval, divided by the mean pairwise state distance
+      (0 = perfect, ~1 = random). It rewards shared state geometry, not image identity.
+    - ``group_top1`` (if ``groups`` is given): fraction of top-1 hits inside the right episode,
+      with its chance ``group_chance``. In video, frames of the same held-out episode are
+      near-duplicate distractors, so exact top-1 is strict; read it with ``state_err_top1``.
+    - ``null_permuted_top1``: the rotation is fitted on shuffled pairs (should sit at chance).
+    - ``chance``: k / n_test. Always compare against an untrained (step 0) encoder too:
+      random features often preserve enough pixel geometry to align well above chance.
+
+    The inner CV that picks the ridge alpha is not grouped; if episodes leak inside the fit
+    split, alpha comes out smaller and the ridge map overfits, which can only shrink the gap.
+    """
+    a = _as_matrix(X_a, "X_a")
+    b = _as_matrix(X_b, "X_b")
+    n = a.shape[0]
+    if b.shape[0] != n:
+        raise ValueError(
+            f"procrustes_retrieval requires aligned rows; got {a.shape[0]} and {b.shape[0]}"
+        )
+    if groups is not None and len(groups) != n:
+        raise ValueError(f"groups length {len(groups)} != number of samples {n}")
+
+    warnings: list[str] = []
+    group_codes: np.ndarray | None = None
+    if groups is not None:
+        _, group_codes = np.unique(np.asarray(groups), return_inverse=True)
+        group_codes = group_codes.reshape(-1)
+    result: dict[str, Any] = {
+        "n": int(n),
+        "n_fit": None,
+        "n_test": None,
+        "k_dims": None,
+        "repeats": 0,
+        "grouped": False,
+        "n_groups": int(group_codes.max()) + 1 if group_codes is not None and group_codes.size else None,
+        "metric": "cosine",
+        "topk": [],
+        "orthogonal": None,
+        "ridge": None,
+        "top1": None,
+        "top1_std": None,
+        "top10": None,
+        "mrr": None,
+        "match_cos": None,
+        "top1_ridge": None,
+        "match_cos_ridge": None,
+        "isometry_gap_top1": None,
+        "isometry_gap_cos": None,
+        "chance": None,
+        "null_permuted_top1": None,
+        "lift_over_chance": None,
+        "state_err_top1": None,
+        "group_top1": None,
+        "group_chance": None,
+        "warnings": warnings,
+    }
+    if n < 8:
+        warnings.append("too_few_samples")
+        return result
+    if _is_constant(a) or _is_constant(b):
+        warnings.append("zero_variance")
+        return result
+
+    state_mat = _as_state_matrix(states, n)
+    if states is not None and state_mat is not None:
+        # Standardize each state dimension so coordinates in pixels, radians and velocities
+        # contribute equally to the retrieval error (orientation should be passed as sin/cos).
+        state_mean = state_mat.mean(axis=0, keepdims=True)
+        state_std = state_mat.std(axis=0, keepdims=True)
+        keep_state = state_std[0] > 1e-12
+        state_mat = (
+            (state_mat[:, keep_state] - state_mean[:, keep_state]) / state_std[:, keep_state]
+            if bool(np.any(keep_state))
+            else None
+        )
+    if states is not None and state_mat is None:
+        warnings.append("states_ignored")
+    if groups is None:
+        warnings.append("no_groups")
+
+    rng = np.random.default_rng(seed)
+    topk_req = sorted({int(k) for k in topk if int(k) >= 1}) or [1]
+    reps = max(1, int(n_repeats))
+    recs: dict[str, list[dict[str, float | None]]] = {
+        "orth_ab": [],
+        "orth_ba": [],
+        "ridge_ab": [],
+        "ridge_ba": [],
+    }
+    null_top1: list[float] = []
+    n_fits: list[int] = []
+    n_tests: list[int] = []
+    grouped_flags: list[bool] = []
+    k_used: list[int] = []
+    topk_used = topk_req
+
+    for _ in range(reps):
+        fit_idx, test_idx, grouped = _split_fit_test(n, group_codes, fit_fraction, rng)
+        n_fit, n_test = int(fit_idx.size), int(test_idx.size)
+        k_cap = max(1, min(a.shape[1], b.shape[1], n_fit - 1))
+        if n_components is None:
+            k = max(min(2, k_cap), min(k_cap, n_fit // 4))
+        else:
+            k = max(1, min(int(n_components), k_cap))
+        a_fit, a_test = _pca_project(a, fit_idx, test_idx, k)
+        b_fit, b_test = _pca_project(b, fit_idx, test_idx, k)
+        a_fit_n, a_test_n = _row_normalize(a_fit), _row_normalize(a_test)
+        b_fit_n, b_test_n = _row_normalize(b_fit), _row_normalize(b_test)
+
+        u, _, vt = np.linalg.svd(a_fit_n.T @ b_fit_n)
+        rot = u @ vt
+        topk_used = [kk for kk in topk_req if kk <= n_test] or [1]
+        extra = {
+            "states": state_mat[test_idx] if state_mat is not None else None,
+            "group_ids": group_codes[test_idx] if group_codes is not None else None,
+        }
+
+        recs["orth_ab"].append(_retrieval_stats(_row_normalize(a_test_n @ rot), b_test_n, topk_used, **extra))
+        recs["orth_ba"].append(_retrieval_stats(_row_normalize(b_test_n @ rot.T), a_test_n, topk_used, **extra))
+        if with_ridge:
+            map_ab = _ridge_map(a_fit_n, b_fit_n, a_test_n)
+            map_ba = _ridge_map(b_fit_n, a_fit_n, b_test_n)
+            recs["ridge_ab"].append(_retrieval_stats(_row_normalize(map_ab), b_test_n, topk_used, **extra))
+            recs["ridge_ba"].append(_retrieval_stats(_row_normalize(map_ba), a_test_n, topk_used, **extra))
+        if with_null:
+            perm = rng.permutation(n_fit)
+            u0, _, vt0 = np.linalg.svd(a_fit_n.T @ b_fit_n[perm])
+            null_top1.append(
+                _retrieval_stats(_row_normalize(a_test_n @ (u0 @ vt0)), b_test_n, [1])["top1"] or 0.0
+            )
+        n_fits.append(n_fit)
+        n_tests.append(n_test)
+        grouped_flags.append(grouped)
+        k_used.append(k)
+
+    orth = {"a_to_b": _aggregate_retrieval(recs["orth_ab"]), "b_to_a": _aggregate_retrieval(recs["orth_ba"])}
+    ridge = (
+        {"a_to_b": _aggregate_retrieval(recs["ridge_ab"]), "b_to_a": _aggregate_retrieval(recs["ridge_ba"])}
+        if with_ridge
+        else None
+    )
+
+    def _both(block: Mapping[str, Mapping[str, float | None]] | None, key: str) -> float | None:
+        if block is None:
+            return None
+        vals = [block[d].get(key) for d in ("a_to_b", "b_to_a")]
+        vals = [float(v) for v in vals if v is not None]
+        return float(np.mean(vals)) if vals else None
+
+    mean_test = float(np.mean(n_tests))
+    pair_top1 = [
+        0.5 * ((x.get("top1") or 0.0) + (y.get("top1") or 0.0))
+        for x, y in zip(recs["orth_ab"], recs["orth_ba"])
+    ]
+    top1 = _both(orth, "top1")
+    top1_ridge = _both(ridge, "top1")
+    cos_orth = _both(orth, "match_cos")
+    cos_ridge = _both(ridge, "match_cos")
+    chance = {f"top{k}": float(min(1.0, k / mean_test)) for k in topk_used}
+
+    k_final = int(round(float(np.mean(k_used))))
+    if k_final < min(a.shape[1], b.shape[1]):
+        warnings.append("pca_reduced")
+    if groups is not None and not all(grouped_flags):
+        warnings.append("group_split_fallback")
+    if mean_test < 20:
+        warnings.append("few_test_samples")
+    if float(np.mean(n_fits)) < 4.0 * k_final:
+        warnings.append("few_fit_samples")
+
+    result.update(
+        {
+            "n_fit": int(round(float(np.mean(n_fits)))),
+            "n_test": int(round(mean_test)),
+            "k_dims": k_final,
+            "repeats": reps,
+            "grouped": bool(groups is not None and all(grouped_flags)),
+            "topk": list(topk_used),
+            "orthogonal": orth,
+            "ridge": ridge,
+            "top1": top1,
+            "top1_std": float(np.std(pair_top1)),
+            "top10": _both(orth, "top10"),
+            "mrr": _both(orth, "mrr"),
+            "match_cos": cos_orth,
+            "top1_ridge": top1_ridge,
+            "match_cos_ridge": cos_ridge,
+            "isometry_gap_top1": (
+                float(top1_ridge - top1) if top1_ridge is not None and top1 is not None else None
+            ),
+            "isometry_gap_cos": (
+                float(cos_ridge - cos_orth) if cos_ridge is not None and cos_orth is not None else None
+            ),
+            "chance": chance,
+            "null_permuted_top1": (float(np.mean(null_top1)) if null_top1 else None),
+            "lift_over_chance": (
+                float(top1 / chance["top1"]) if top1 is not None and chance.get("top1") else None
+            ),
+            "state_err_top1": _both(orth, "state_err_top1"),
+            "group_top1": _both(orth, "group_top1"),
+            "group_chance": _both(orth, "group_chance"),
+        }
+    )
+    return result
+
+
 def _safe_delta(b: float | None, a: float | None) -> float | None:
     if a is None or b is None:
         return None
@@ -1237,6 +2023,11 @@ def compare_runs(
     dir_a: Mapping[str, Mapping[str, Any]] | None = None,
     dir_b: Mapping[str, Mapping[str, Any]] | None = None,
     k: int = 10,
+    groups: Sequence[Any] | None = None,
+    states: Any = None,
+    procrustes: bool = True,
+    procrustes_repeats: int = 3,
+    procrustes_max_samples: int = 2000,
 ) -> dict[str, Any]:
     """Compare Baseline/Original run (A) vs Regularized/Modified run (B) on aligned samples.
 
@@ -1244,6 +2035,9 @@ def compare_runs(
     - Did the regularizer propagate into internal encoder blocks, or only cosmetically whiten Z?
     - How did effective rank, anisotropy, off-diagonal correlation, and Gaussianity (kurtosis) shift?
     - Does B preserve A's representations (R^2(B->A), cross-CKA, kNN overlap) or overwrite them?
+    - Are both runs the same geometry up to a rotation? (held-out Procrustes retrieval; pass
+      ``groups`` = episode ids so no episode is used both to fit and to test the rotation, and
+      ``states`` = ground-truth state vectors to score retrieval errors in state space)
     """
     la = list(layers_a)
     lb = list(layers_b)
@@ -1270,12 +2064,45 @@ def compare_runs(
     idx_map_a = {name: i for i, name in enumerate(la)}
     idx_map_b = {name: i for i, name in enumerate(lb)}
 
+    # Held-out Procrustes retrieval: cheap per-layer version (no ridge / null) on a common
+    # deterministic subsample, full version (ridge isometry gap + permuted null) on the final pair.
+    proc_rows: np.ndarray | None = None
+    proc_groups: list[Any] | None = None
+    proc_states: np.ndarray | None = None
+    if procrustes and pairs:
+        n_rows = _as_matrix(acts_a[pairs[0][0]]).shape[0]
+        proc_rows = np.arange(n_rows)
+        if procrustes_max_samples and n_rows > int(procrustes_max_samples):
+            sub_rng = np.random.default_rng(12345)
+            proc_rows = np.sort(sub_rng.choice(n_rows, size=int(procrustes_max_samples), replace=False))
+        if groups is not None and len(groups) == n_rows:
+            g_arr = np.asarray(groups)
+            proc_groups = list(g_arr[proc_rows])
+        st = _as_state_matrix(states, n_rows)
+        if st is not None:
+            proc_states = st[proc_rows]
+    final_alignment: dict[str, Any] | None = None
+
     matched: list[dict[str, Any]] = []
-    for name_a, name_b, label in pairs:
+    for pair_idx, (name_a, name_b, label) in enumerate(pairs):
         xa = acts_a[name_a]
         xb = acts_b[name_b]
         dire = directional_analysis(xa, xb)
         nb = neighborhood_preservation(xa, xb, k=k)
+        proc: dict[str, Any] | None = None
+        if proc_rows is not None:
+            is_final = pair_idx == len(pairs) - 1
+            proc = procrustes_retrieval(
+                _as_matrix(xa)[proc_rows],
+                _as_matrix(xb)[proc_rows],
+                groups=proc_groups,
+                states=proc_states,
+                n_repeats=procrustes_repeats,
+                with_ridge=is_final,
+                with_null=is_final,
+            )
+            if is_final:
+                final_alignment = proc
         cka_val = cross_cka[idx_map_a[name_a]][idx_map_b[name_b]]
         g_a = ga[name_a]
         g_b = gb[name_b]
@@ -1331,6 +2158,12 @@ def compare_runs(
                     "knn_overlap": nb["knn_overlap"],
                     "trustworthiness": nb["trustworthiness"],
                     "continuity": nb["continuity"],
+                    "procrustes_top1": (proc or {}).get("top1"),
+                    "procrustes_top10": (proc or {}).get("top10"),
+                    "procrustes_match_cos": (proc or {}).get("match_cos"),
+                    "procrustes_chance_top1": ((proc or {}).get("chance") or {}).get("top1"),
+                    "procrustes_state_err": (proc or {}).get("state_err_top1"),
+                    "procrustes_isometry_gap": (proc or {}).get("isometry_gap_top1"),
                 },
             }
         )
@@ -1398,12 +2231,52 @@ def compare_runs(
                 }
             )
 
+    if final_alignment is not None and final_alignment.get("top1") is not None and matched:
+        fin_label = matched[-1]["label"]
+        top1 = float(final_alignment["top1"])
+        chance1 = float((final_alignment.get("chance") or {}).get("top1") or 0.0)
+        state_err = final_alignment.get("state_err_top1")
+        gap = final_alignment.get("isometry_gap_top1")
+        split_note = (
+            "episode-grouped split"
+            if final_alignment.get("grouped")
+            else "random split; pass episode ids as groups to avoid near-duplicate leakage"
+        )
+        if top1 <= max(2.0 * chance1, chance1 + 0.02) and (state_err is None or state_err >= 0.8):
+            verdicts.append(
+                {
+                    "severity": "warn",
+                    "kind": "no_shared_geometry",
+                    "title": f"Held-out Procrustes retrieval at chance in '{fin_label}' (top-1 {top1:.2f} vs chance {chance1:.2f})",
+                    "detail": f"No rotation maps one final space onto the other on unseen samples ({split_note}).",
+                }
+            )
+        elif top1 >= 0.8:
+            verdicts.append(
+                {
+                    "severity": "ok",
+                    "kind": "shared_geometry",
+                    "title": f"Same geometry up to rotation in '{fin_label}' (held-out Procrustes top-1 {top1:.2f}, chance {chance1:.2f})",
+                    "detail": f"A single orthogonal map aligns unseen samples ({split_note}); the runs differ mostly by rotation.",
+                }
+            )
+        if gap is not None and gap >= 0.15:
+            verdicts.append(
+                {
+                    "severity": "warn",
+                    "kind": "non_isometric_alignment",
+                    "title": f"Linearly related but not by a rotation (ridge top-1 exceeds Procrustes by {gap:.2f})",
+                    "detail": "Scales/shears differ between the runs: transfer latents with a general linear map, not Procrustes.",
+                }
+            )
+
     return {
         "layers_a": la,
         "layers_b": lb,
         "cross_cka_matrix": cross_cka,
         "matched": matched,
         "verdicts": verdicts,
+        "alignment": final_alignment,
     }
 
 
@@ -1415,14 +2288,24 @@ def sigreg_characteristic_stats(
     num_slices: int = 48,
     seed: int = 0,
     eps: float = 1e-8,
+    normalize: bool = True,
 ) -> dict[str, Any]:
-    """Exact empirical SIGReg characteristic-function discrepancy on the LeJEPA grid (Eq. 4).
+    """Empirical SIGReg characteristic-function discrepancy on the LeJEPA grid (Eq. 4).
 
     Grid from Balestriero & LeCun / Chen (2026) Sec. 2.2:
       t_j = 5j / 8 for -8 <= j <= 8, p_j = exp(-t_j^2 / 2),
       w_j = (5/8) * p_j with endpoint weights halved.
-    Evaluated on globally RMS-scaled centered X along deterministic random unit directions
-    so anisotropy and off-diagonal correlations are penalized (not hidden by per-dim whitening).
+
+    ``rn`` uses the complex discrepancy |phi_hat(t) - exp(-t^2/2)|^2 (real AND imaginary parts),
+    averaged over deterministic random unit directions.
+
+    - ``normalize=True`` (default, "shape" statistic): X is centered and divided by its global
+      RMS per dimension first, so a mean offset or a global scale are NOT penalized; only
+      anisotropy, correlations and non-Gaussian shape remain.
+    - ``normalize=False`` ("raw" statistic): X is used as is, which is what a SIGReg loss on
+      these embeddings sees (offsets rotate the phase, scale != 1 changes the decay).
+
+    ``cf_mae`` and ``curve`` use the modulus |phi_hat|, which is blind to the phase (offsets).
     """
     arr = _as_matrix(X)
     n, dim = arr.shape
@@ -1447,20 +2330,22 @@ def sigreg_characteristic_stats(
             "curve": {"t": t_pos, "target": target_pos, "empirical": [None] * len(t_pos)},
         }
 
-    centered = arr - arr.mean(axis=0, keepdims=True)
-    rms_per_dim = math.sqrt(float(np.mean(centered * centered)))
-    if rms_per_dim <= eps:
-        # Constant / collapsed code: phi_hat = 1 everywhere
-        rn_const = float(np.sum(w_full * float(n) * (1.0 - p_full) ** 2))
-        mae_const = float(np.mean(np.abs(1.0 - p_full[pos_mask])))
-        return {
-            "rn": rn_const,
-            "finite_n_floor": finite_n_floor,
-            "cf_mae": mae_const,
-            "curve": {"t": t_pos, "target": target_pos, "empirical": [1.0] * len(t_pos)},
-        }
-
-    scaled = centered / rms_per_dim  # [N, D]
+    if normalize:
+        centered = arr - arr.mean(axis=0, keepdims=True)
+        rms_per_dim = math.sqrt(float(np.mean(centered * centered)))
+        if rms_per_dim <= eps:
+            # Constant / collapsed code: phi_hat = 1 everywhere
+            rn_const = float(np.sum(w_full * float(n) * (1.0 - p_full) ** 2))
+            mae_const = float(np.mean(np.abs(1.0 - p_full[pos_mask])))
+            return {
+                "rn": rn_const,
+                "finite_n_floor": finite_n_floor,
+                "cf_mae": mae_const,
+                "curve": {"t": t_pos, "target": target_pos, "empirical": [1.0] * len(t_pos)},
+            }
+        scaled = centered / rms_per_dim  # [N, D]
+    else:
+        scaled = arr  # raw embeddings, exactly as the regularizer sees them
     if dim == 1:
         proj = scaled  # [N, 1]
     else:
@@ -1503,6 +2388,7 @@ def readout_robustness(
     repeats: int = 3,
     seed: int = 0,
     eps: float = 1e-8,
+    groups: Sequence[Any] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Evaluate readout accuracy/R^2 under additive Gaussian readout noise sigma * W_0.
 
@@ -1540,7 +2426,7 @@ def readout_robustness(
     metric_name = "balanced_accuracy" if resolved == "classification" else "r2"
     for idx_s, sigma in enumerate(sigma_list):
         if sigma <= 0.0:
-            res = probe_layer(arr, targets, task=resolved, folds=folds, seed=seed)
+            res = probe_layer(arr, targets, task=resolved, folds=folds, seed=seed, n_boot=0, groups=groups)
             metric_name = res.get("metric") or metric_name
             scores.append(res["linear_score"])
         else:
@@ -1548,7 +2434,7 @@ def readout_robustness(
             for rep in range(max(1, int(repeats))):
                 rng = np.random.default_rng(seed + 1009 * idx_s + 37 * rep)
                 noisy = arr + (sigma * noise_unit) * rng.normal(size=arr.shape)
-                res = probe_layer(noisy, targets, task=resolved, folds=folds, seed=seed)
+                res = probe_layer(noisy, targets, task=resolved, folds=folds, seed=seed, n_boot=0, groups=groups)
                 if res["linear_score"] is not None:
                     reps.append(float(res["linear_score"]))
             scores.append(float(np.mean(reps)) if reps else None)
@@ -1614,6 +2500,7 @@ def readout_robustness_by_depth(
     folds: int = 5,
     repeats: int = 2,
     seed: int = 0,
+    groups: Sequence[Any] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     names = list(layer_names)
     resolved = _infer_probe_task(targets) if task == "auto" else task
@@ -1626,6 +2513,7 @@ def readout_robustness_by_depth(
             folds=folds,
             repeats=repeats,
             seed=seed,
+            groups=groups,
         )
         for name in names
     }
@@ -1662,6 +2550,16 @@ def _encode_factor_design(values: Sequence[Any]) -> np.ndarray:
     return np.column_stack([z, z * z, z * z * z])
 
 
+def _constant_within_groups(values: Sequence[Any], codes: np.ndarray) -> bool:
+    arr = np.asarray(values)
+    keys = arr.astype(str) if arr.ndim == 1 else np.array([str(v) for v in arr.tolist()])
+    first: dict[int, str] = {}
+    for g, v in zip(codes.tolist(), keys.tolist()):
+        if first.setdefault(g, v) != v:
+            return False
+    return True
+
+
 def factor_variance_decomposition(
     X: np.ndarray,
     factor_a: Sequence[Any],
@@ -1669,6 +2567,7 @@ def factor_variance_decomposition(
     *,
     folds: int = 5,
     seed: int = 0,
+    groups: Sequence[Any] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Out-of-fold orthogonal variance decomposition for background/slow A vs task B (Lemma 1).
 
@@ -1685,8 +2584,19 @@ def factor_variance_decomposition(
     if factor_b is not None and len(factor_b) != n:
         raise ValueError(f"factor_b length {len(factor_b)} != X rows {n}")
 
+    group_note = None
+    if groups is not None:
+        codes = _group_codes(groups, n)
+        # A categorical factor that is constant inside every episode (e.g. a per-episode
+        # background id) has unseen categories in every held-out episode: a grouped split would
+        # report R^2 ~ 0 by construction. Use a per-sample split for that decomposition instead.
+        for fac in (factor_a, factor_b):
+            if fac is not None and _infer_probe_task(fac) == "classification" and _constant_within_groups(fac, codes):
+                groups = None
+                group_note = "categorical_factor_nested_in_groups"
+                break
     des_a = _encode_factor_design(factor_a)
-    r2_a_raw = _cv_ridge_predict(des_a, arr, folds=folds, seed=seed)["r2"]
+    r2_a_raw = _cv_ridge_predict(des_a, arr, folds=folds, seed=seed, groups=groups)["r2"]
     var_a = float(min(1.0, max(0.0, r2_a_raw))) if r2_a_raw is not None else None
     h_frac = float(1.0 - var_a) if var_a is not None else None
 
@@ -1700,14 +2610,16 @@ def factor_variance_decomposition(
             "shared_ab_fraction": None,
             "residual_fraction": h_frac,
             "hijacking_ratio": None,
+            "grouped": groups is not None,
+            "group_split_skipped": group_note,
         }
 
     des_b = _encode_factor_design(factor_b)
-    r2_b_raw = _cv_ridge_predict(des_b, arr, folds=folds, seed=seed)["r2"]
+    r2_b_raw = _cv_ridge_predict(des_b, arr, folds=folds, seed=seed, groups=groups)["r2"]
     var_b = float(min(1.0, max(0.0, r2_b_raw))) if r2_b_raw is not None else None
 
     des_ab = np.hstack([des_a, des_b])
-    r2_ab_raw = _cv_ridge_predict(des_ab, arr, folds=folds, seed=seed)["r2"]
+    r2_ab_raw = _cv_ridge_predict(des_ab, arr, folds=folds, seed=seed, groups=groups)["r2"]
     if var_a is None or var_b is None or r2_ab_raw is None:
         return {
             "var_explained_by_a": var_a,
@@ -1718,6 +2630,8 @@ def factor_variance_decomposition(
             "shared_ab_fraction": None,
             "residual_fraction": None,
             "hijacking_ratio": None,
+            "grouped": groups is not None,
+            "group_split_skipped": group_note,
         }
 
     var_ab = float(min(1.0, max(var_a, var_b, r2_ab_raw)))
@@ -1737,6 +2651,8 @@ def factor_variance_decomposition(
         "shared_ab_fraction": shared_ab,
         "residual_fraction": residual,
         "hijacking_ratio": hijacking,
+        "grouped": groups is not None,
+        "group_split_skipped": group_note,
     }
 
 
@@ -1748,11 +2664,12 @@ def factor_decomposition_by_depth(
     *,
     folds: int = 5,
     seed: int = 0,
+    groups: Sequence[Any] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     names = list(layer_names)
     per_layer = {
         name: factor_variance_decomposition(
-            matrices[name], factor_a, factor_b, folds=folds, seed=seed
+            matrices[name], factor_a, factor_b, folds=folds, seed=seed, groups=groups
         )
         for name in names
     }
@@ -1788,6 +2705,7 @@ def intrinsic_dim_twonn(
     max_samples: int = 2000,
     seed: int = 0,
     eps: float = 1e-12,
+    groups: Sequence[Any] | np.ndarray | None = None,
 ) -> float | None:
     """Estimate non-linear local intrinsic dimension via TwoNN (Facco et al., 2017).
 
@@ -1795,24 +2713,36 @@ def intrinsic_dim_twonn(
     neighbor distances. Under a locally uniform d-dimensional manifold,
     -log(1 - F(mu)) = d * log(mu). Trimming the top 10% extreme ratios prevents outliers
     from skewing the through-origin regression slope.
+
+    With ``groups`` (episode ids), neighbors from the same episode are excluded when finding
+    r_1 and r_2. Consecutive video frames are near-duplicates of their own episode, so the
+    ungrouped estimator measures the 1-D temporal trajectory instead of state-space geometry.
     """
     arr = _as_matrix(X)
     n, _ = arr.shape
+    codes = _group_codes(groups, n) if groups is not None else None
     if n < 6:
+        return None
+    if codes is not None and int(codes.max()) + 1 < 2:
         return None
     if n > max_samples:
         rng = np.random.default_rng(seed)
         idx = rng.choice(n, size=max_samples, replace=False)
         arr = arr[idx]
+        codes = codes[idx] if codes is not None else None
         n = max_samples
 
     dists = pairwise_distances(arr, metric="euclidean")
     np.fill_diagonal(dists, np.inf)
-    # Sort each row to locate first two strictly positive distinct neighbors
-    part = np.sort(dists, axis=1)
+    part = np.sort(dists, axis=1) if codes is None else None
     ratios: list[float] = []
     for i in range(n):
-        row = part[i]
+        if codes is not None:
+            row = dists[i].copy()
+            row[codes == codes[i]] = np.inf
+            row = np.sort(row)
+        else:
+            row = part[i]
         nz = row[row > eps]
         if nz.size >= 2 and np.isfinite(nz[0]) and np.isfinite(nz[1]):
             mu = float(nz[1] / nz[0])
@@ -2102,8 +3032,12 @@ def _bootstrap_r2_ci(
     n_boot: int = 120,
     ci: float = 0.95,
     seed: int = 0,
+    groups: np.ndarray | None = None,
 ) -> dict[str, float | None]:
-    """Bootstrap CI for multi-output variance-weighted R^2 from out-of-fold predictions."""
+    """Bootstrap CI for multi-output variance-weighted R^2 from out-of-fold predictions.
+
+    With ``groups`` (episode codes) whole episodes are resampled (cluster bootstrap).
+    """
     n = int(y_true.shape[0])
     if n < 4 or n_boot <= 0:
         return {"ci_low": None, "ci_high": None}
@@ -2111,13 +3045,49 @@ def _bootstrap_r2_ci(
     err_sq = np.sum((y_true - y_pred) ** 2, axis=1)
     r2s = np.empty(int(n_boot), dtype=np.float64)
     for b in range(int(n_boot)):
-        idx = rng.integers(0, n, size=n)
+        idx = _bootstrap_indices(rng, n, groups)
         yb = y_true[idx]
         yc = yb - yb.mean(axis=0, keepdims=True)
         sst = float(np.sum(yc * yc))
         r2s[b] = 1.0 - float(err_sq[idx].sum()) / max(sst, 1e-12) if sst > 1e-12 else 0.0
     alpha = max(0.0, min(0.5, (1.0 - float(ci)) * 0.5))
     lo, hi = np.quantile(r2s, [alpha, 1.0 - alpha])
+    return {"ci_low": float(lo), "ci_high": float(hi)}
+
+
+def _balanced_accuracy(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Mean per-class recall over the classes present in y_true (chance = 1 / C)."""
+    y_true = np.asarray(y_true)
+    y_pred = np.asarray(y_pred)
+    classes = np.unique(y_true)
+    if classes.size == 0:
+        return 0.0
+    recalls = [float(np.mean(y_pred[y_true == c] == c)) for c in classes]
+    return float(np.mean(recalls))
+
+
+def _bootstrap_balanced_accuracy_ci(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    *,
+    n_boot: int = 120,
+    ci: float = 0.95,
+    seed: int = 0,
+    groups: np.ndarray | None = None,
+) -> dict[str, float | None]:
+    """Percentile bootstrap CI for balanced accuracy (cluster bootstrap when groups are given)."""
+    y_true = np.asarray(y_true)
+    y_pred = np.asarray(y_pred)
+    n = int(y_true.shape[0])
+    if n < 4 or n_boot <= 0:
+        return {"ci_low": None, "ci_high": None}
+    rng = np.random.default_rng(seed)
+    vals = np.empty(int(n_boot), dtype=np.float64)
+    for b in range(int(n_boot)):
+        idx = _bootstrap_indices(rng, n, groups)
+        vals[b] = _balanced_accuracy(y_true[idx], y_pred[idx])
+    alpha = max(0.0, min(0.5, (1.0 - float(ci)) * 0.5))
+    lo, hi = np.quantile(vals, [alpha, 1.0 - alpha])
     return {"ci_low": float(lo), "ci_high": float(hi)}
 
 
@@ -2128,18 +3098,40 @@ def bootstrap_layer_geometry(
     ci: float = 0.95,
     max_twonn_samples: int = 512,
     seed: int = 0,
+    groups: Sequence[Any] | np.ndarray | None = None,
 ) -> dict[str, dict[str, float | None]]:
-    """Bootstrap 95% CIs for key layer geometry metrics (effective_rank, CEF, aniso, R_N, TwoNN ID)."""
+    """Bootstrap 95% CIs for key layer geometry metrics (effective_rank, CEF, aniso, R_N, TwoNN ID).
+
+    With ``groups`` (episode ids) whole episodes are resampled (cluster bootstrap). A resample
+    with replacement duplicates ~37% of the rows; rank-like and distribution statistics are
+    biased by duplicates, so the interval is the bootstrap spread shifted so that its median
+    sits on the full-sample estimate (``bias`` = bootstrap median - estimate).
+    """
     arr = _as_matrix(X)
     n = arr.shape[0]
+    codes = _group_codes(groups, n) if groups is not None else None
     keys = ("effective_rank", "centered_energy_fraction", "anisotropy_raw", "sigreg_rn", "intrinsic_dim_twonn")
     if n < 8 or not _has_variance(arr):
-        return {k: {"ci_low": None, "ci_high": None} for k in keys}
+        return {k: {"ci_low": None, "ci_high": None, "bias": None} for k in keys}
+
+    point: dict[str, float | None] = {}
+    centered_full = arr - arr.mean(axis=0, keepdims=True)
+    sv_full = np.linalg.svd(centered_full, compute_uv=False)
+    eig_full = np.clip((sv_full * sv_full) / float(n), 0.0, None)
+    esum_full = float(eig_full.sum())
+    point["effective_rank"] = _entropy_effective_rank(eig_full) if esum_full > 1e-12 else None
+    tot_full = float(np.mean(np.sum(arr * arr, axis=1)))
+    point["centered_energy_fraction"] = float(min(1.0, max(0.0, esum_full / max(tot_full, 1e-12))))
+    point["anisotropy_raw"] = _exact_anisotropy(arr)
+    point["sigreg_rn"] = sigreg_characteristic_stats(arr, num_slices=64, seed=seed)["rn"]
+    point["intrinsic_dim_twonn"] = intrinsic_dim_twonn(
+        arr, max_samples=max_twonn_samples, seed=seed, groups=codes,
+    )
 
     rng = np.random.default_rng(seed)
     samples: dict[str, list[float]] = {k: [] for k in keys}
     for b in range(max(4, int(n_boot))):
-        idx = rng.integers(0, n, size=n)
+        idx = _bootstrap_indices(rng, n, codes)
         xb = arr[idx]
         centered = xb - xb.mean(axis=0, keepdims=True)
         sv = np.linalg.svd(centered, compute_uv=False)
@@ -2157,21 +3149,39 @@ def bootstrap_layer_geometry(
         sr = sigreg_characteristic_stats(xb, num_slices=64, seed=seed + b)
         if sr["rn"] is not None:
             samples["sigreg_rn"].append(float(sr["rn"]))
-        # For TwoNN bootstrap, subsample distinct rows (duplicates have r_1 = 0)
-        uniq_idx = np.unique(idx)
-        if uniq_idx.size >= 8:
-            sub = arr[uniq_idx[:max_twonn_samples]]
-            id_v = intrinsic_dim_twonn(sub, max_samples=max_twonn_samples, seed=seed + b)
-            if id_v is not None:
-                samples["intrinsic_dim_twonn"].append(id_v)
+        if codes is not None:
+            id_v = intrinsic_dim_twonn(
+                xb, max_samples=max_twonn_samples, seed=seed + b, groups=codes[idx],
+            )
+        else:
+            # For TwoNN bootstrap, subsample distinct rows (duplicates have r_1 = 0)
+            uniq_idx = np.unique(idx)
+            id_v = None
+            if uniq_idx.size >= 8:
+                sub = arr[uniq_idx[:max_twonn_samples]]
+                id_v = intrinsic_dim_twonn(sub, max_samples=max_twonn_samples, seed=seed + b)
+        if id_v is not None:
+            samples["intrinsic_dim_twonn"].append(id_v)
 
     alpha = max(0.0, min(0.5, (1.0 - float(ci)) * 0.5))
+    bounds = {
+        "centered_energy_fraction": (0.0, 1.0),
+        "anisotropy_raw": (-1.0, 1.0),
+        "effective_rank": (1.0, float(min(n, arr.shape[1]))),
+    }
     out: dict[str, dict[str, float | None]] = {}
     for k in keys:
-        vals = samples[k]
-        if len(vals) >= 3:
-            lo, hi = np.quantile(np.asarray(vals, dtype=np.float64), [alpha, 1.0 - alpha])
-            out[k] = {"ci_low": float(lo), "ci_high": float(hi)}
+        vals = np.asarray(samples[k], dtype=np.float64)
+        est = point.get(k)
+        if vals.size >= 3:
+            lo, hi, med = np.quantile(vals, [alpha, 1.0 - alpha, 0.5])
+            shift = float(med - est) if est is not None else 0.0
+            lo_b, hi_b = bounds.get(k, (0.0, float("inf")))
+            out[k] = {
+                "ci_low": float(min(max(lo - shift, lo_b), hi_b)),
+                "ci_high": float(min(max(hi - shift, lo_b), hi_b)),
+                "bias": shift if est is not None else None,
+            }
         else:
-            out[k] = {"ci_low": None, "ci_high": None}
+            out[k] = {"ci_low": None, "ci_high": None, "bias": None}
     return out

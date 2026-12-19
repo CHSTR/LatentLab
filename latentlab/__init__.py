@@ -11,7 +11,7 @@ from latentlab.projection import Projector, align_procrustes, project_layers_ali
 from latentlab.server import ObservatoryBackend, create_server, serve
 from latentlab.store import RunStore
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 
 def inspect(

@@ -13,6 +13,7 @@ import numpy as np
 
 from latentlab.metrics import (
     compare_runs,
+    detect_group_column,
     directional_analysis,
     factor_decomposition_by_depth,
     knn_neighbors,
@@ -72,6 +73,8 @@ class ObservatoryBackend:
         label_a: str | None = None,
         label_b: str | None = None,
         max_cache_entries: int = 32,
+        group_col: str | None = None,
+        state_col: str | Sequence[str] | None = None,
     ) -> None:
         if runs is not None:
             entries = list(runs)
@@ -103,6 +106,10 @@ class ObservatoryBackend:
         self.store: RunStore = self.runs[0].store
         self.compare_store: RunStore | None = self.runs[1].store if len(self.runs) >= 2 else None
         self.title = title
+        # Episode column (auto-detected when None) and ground-truth state column(s) used by the
+        # held-out Procrustes retrieval in pair comparisons and reports.
+        self.group_col = group_col
+        self.state_col = state_col
         self.label_a = self.runs[0].label
         self.label_b = self.runs[1].label if len(self.runs) >= 2 else None
 
@@ -247,7 +254,7 @@ class ObservatoryBackend:
         if target_col not in metadata:
             raise ValueError(f"Unknown metadata column: {target_col!r}")
 
-        cache_key = (entry.id, step, target_col, task, meta.get("updated_at"))
+        cache_key = (entry.id, step, target_col, task, meta.get("updated_at"), self.group_col)
         with self._lock:
             if cache_key in self._probe_cache:
                 self._probe_cache.move_to_end(cache_key)
@@ -256,7 +263,7 @@ class ObservatoryBackend:
         summary = entry.store.read_step_summary(step)
         layers = list(summary["layers"])
         acts = entry.store.load_activations(step, layers)
-        result = probe_by_depth(layers, acts, metadata[target_col], task=task)
+        result = probe_by_depth(layers, acts, metadata[target_col], task=task, groups=self._groups_for(entry))
         result["run_id"] = entry.id
         result["step"] = step
         result["target"] = target_col
@@ -363,6 +370,39 @@ class ObservatoryBackend:
             "spatial_grid": hs.get("spatial_grid"),
         }
 
+    def _groups_for(self, entry: RunEntry) -> list[Any] | None:
+        """Episode ids of a run's samples (for grouped CV / cluster bootstrap), or None."""
+        meta = entry.store.read_meta()
+        metadata = meta.get("metadata") or {}
+        n = int(meta.get("num_samples") or 0)
+        g_col = detect_group_column(metadata, self.group_col)
+        vals = metadata.get(g_col) if g_col else None
+        return list(vals) if vals is not None and len(vals) == n else None
+
+    def _alignment_inputs(self, entry: RunEntry, n: int) -> tuple[list[Any] | None, Any, str | None]:
+        """Episode ids and state vectors from run metadata (for leakage-free Procrustes splits)."""
+        metadata = entry.store.read_meta().get("metadata") or {}
+        g_col = detect_group_column(metadata, self.group_col)
+        groups = list(metadata[g_col]) if g_col and len(metadata.get(g_col) or []) == n else None
+        states = None
+        cols = [self.state_col] if isinstance(self.state_col, str) else list(self.state_col or [])
+        blocks = []
+        for col in cols:
+            vals = metadata.get(col)
+            if vals is None or len(vals) != n:
+                continue
+            try:
+                arr = np.asarray(vals, dtype=np.float64).reshape(n, -1)
+            except (TypeError, ValueError):
+                continue
+            std = arr.std(axis=0)
+            keep = std > 1e-12
+            if np.any(keep):
+                blocks.append((arr[:, keep] - arr[:, keep].mean(axis=0)) / std[keep])
+        if blocks:
+            states = np.concatenate(blocks, axis=1)
+        return groups, states, (g_col if groups is not None else None)
+
     def _compare_pair_entries(
         self, entry_a: RunEntry, step_a: int, entry_b: RunEntry, step_b: int, *, k: int = 10
     ) -> dict[str, Any]:
@@ -377,6 +417,8 @@ class ObservatoryBackend:
             step_b,
             sum_b.get("timestamp"),
             k,
+            self.group_col,
+            str(self.state_col),
         )
         with self._lock:
             if cache_key in self._cmp_cache:
@@ -385,6 +427,7 @@ class ObservatoryBackend:
 
         acts_a = entry_a.store.load_activations(step_a, sum_a["layers"])
         acts_b = entry_b.store.load_activations(step_b, sum_b["layers"])
+        groups, states, g_col = self._alignment_inputs(entry_a, int(sum_a["num_samples"]))
         res = compare_runs(
             sum_a["layers"],
             acts_a,
@@ -395,7 +438,10 @@ class ObservatoryBackend:
             dir_a=sum_a.get("directional_vs_ref"),
             dir_b=sum_b.get("directional_vs_ref"),
             k=k,
+            groups=groups,
+            states=states,
         )
+        res["alignment_group_col"] = g_col
         meta_a = entry_a.store.read_meta()
         meta_b = entry_b.store.read_meta()
         payload = {
@@ -457,8 +503,8 @@ class ObservatoryBackend:
             "target": target,
             "step_a": step_a,
             "step_b": step_b,
-            "a": probe_by_depth(sum_a["layers"], acts_a, metadata[target]),
-            "b": probe_by_depth(sum_b["layers"], acts_b, metadata[target]),
+            "a": probe_by_depth(sum_a["layers"], acts_a, metadata[target], groups=self._groups_for(entry_a)),
+            "b": probe_by_depth(sum_b["layers"], acts_b, metadata[target], groups=self._groups_for(entry_a)),
         }
 
     def compare_multi_api(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -539,7 +585,6 @@ class ObservatoryBackend:
                         "offdiag_corr_rms": fin_g.get("offdiag_corr_rms"),
                         "mean_abs_excess_kurtosis": fin_g.get("mean_abs_excess_kurtosis"),
                         "sigreg_rn": fin_g.get("sigreg_rn"),
-                        "sigreg_floor": fin_g.get("sigreg_floor"),
                         "var_uniformity_cv": fin_g.get("var_uniformity_cv"),
                         "alpha_req": fin_g.get("alpha_req"),
                         "max_hidden_variance": float(max_hidden),
@@ -593,7 +638,7 @@ class ObservatoryBackend:
             step = _strict_int(req, f"steps[{entry.id}]") if req is not None else avail[-1]
             s = entry.store.read_step_summary(step)
             acts = entry.store.load_activations(step, s["layers"])
-            results[entry.id] = probe_by_depth(s["layers"], acts, target_values)
+            results[entry.id] = probe_by_depth(s["layers"], acts, target_values, groups=self._groups_for(self.runs[0]))
 
         return {"target": target, "results": results}
 
@@ -608,7 +653,7 @@ class ObservatoryBackend:
         metadata = meta.get("metadata") or {}
         if target not in metadata:
             raise ValueError(f"Unknown metadata column: {target!r}")
-        cache_key = ("robust", entry.id, step, target, meta.get("updated_at"))
+        cache_key = ("robust", entry.id, step, target, meta.get("updated_at"), self.group_col)
         with self._lock:
             if cache_key in self._probe_cache:
                 self._probe_cache.move_to_end(cache_key)
@@ -617,7 +662,7 @@ class ObservatoryBackend:
         summary = entry.store.read_step_summary(step)
         layers = list(summary["layers"])
         acts = entry.store.load_activations(step, layers)
-        res = readout_robustness_by_depth(layers, acts, metadata[target])
+        res = readout_robustness_by_depth(layers, acts, metadata[target], groups=self._groups_for(entry))
         res["run_id"] = entry.id
         res["step"] = step
         res["target"] = target
@@ -641,7 +686,7 @@ class ObservatoryBackend:
         if col_b is not None and col_b not in metadata:
             raise ValueError(f"Unknown factor_b column: {col_b!r}")
 
-        cache_key = ("factors", entry.id, step, col_a, col_b, meta.get("updated_at"))
+        cache_key = ("factors", entry.id, step, col_a, col_b, meta.get("updated_at"), self.group_col)
         with self._lock:
             if cache_key in self._probe_cache:
                 self._probe_cache.move_to_end(cache_key)
@@ -655,6 +700,7 @@ class ObservatoryBackend:
             acts,
             metadata[col_a],
             metadata[col_b] if col_b is not None else None,
+            groups=self._groups_for(entry),
         )
         res["run_id"] = entry.id
         res["step"] = step
@@ -684,7 +730,7 @@ class ObservatoryBackend:
             s = entry.store.read_step_summary(step)
             ref = s["ref_layer"]
             acts = entry.store.load_activations(step, [ref])
-            rob = readout_robustness_by_depth([ref], acts, target_values)
+            rob = readout_robustness_by_depth([ref], acts, target_values, groups=self._groups_for(self.runs[0]))
             results[entry.id] = {
                 "ref_layer": ref,
                 **rob["per_layer"][ref],
@@ -718,6 +764,7 @@ class ObservatoryBackend:
                 acts,
                 metadata[col_a],
                 metadata[col_b] if col_b is not None else None,
+                groups=self._groups_for(self.runs[0]),
             )
         return {"factor_a": col_a, "factor_b": col_b, "results": results}
 
@@ -741,6 +788,10 @@ class ObservatoryBackend:
             title=title,
             probe_target=probe_target,
             probe_targets=probe_targets,
+            align=bool(body.get("align", True)),
+            group_col=body.get("group_col") or self.group_col,
+            state_col=body.get("state_col") or self.state_col,
+            align_ref=body.get("align_ref") or None,
         )
 
     def thumb_bytes(self, sample_idx: int, run_id: str | None = None) -> bytes | None:
@@ -926,6 +977,8 @@ def create_server(
     label_b: str | None = None,
     host: str = "127.0.0.1",
     port: int = 8765,
+    group_col: str | None = None,
+    state_col: str | Sequence[str] | None = None,
 ) -> tuple[ThreadingHTTPServer, ObservatoryBackend]:
     entries = _build_run_entries(
         run_dir,
@@ -934,7 +987,7 @@ def create_server(
         label_a=label_a,
         label_b=label_b,
     )
-    backend = ObservatoryBackend(runs=entries, title=title)
+    backend = ObservatoryBackend(runs=entries, title=title, group_col=group_col, state_col=state_col)
     server = ThreadingHTTPServer((host, int(port)), make_handler(backend))
     return server, backend
 
@@ -950,6 +1003,8 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = False,
+    group_col: str | None = None,
+    state_col: str | Sequence[str] | None = None,
 ) -> None:
     """Start the local latentlab observatory HTTP server (single run or N-way comparison)."""
     server, backend = create_server(
@@ -961,6 +1016,8 @@ def serve(
         label_b=label_b,
         host=host,
         port=port,
+        group_col=group_col,
+        state_col=state_col,
     )
     actual_host, actual_port = server.server_address[:2]
     url = f"http://{actual_host}:{actual_port}/"

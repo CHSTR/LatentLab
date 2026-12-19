@@ -58,6 +58,20 @@ const state = {
   projData: null,
   colorBy: "hidden_error",
   selectedRow: null,
+  traj: {
+    active: false,
+    key: null,        // run_id:n the index was built for
+    groupCol: null,   // detected episode column (null -> one sequence in row order)
+    timeCol: null,    // optional within-episode order column
+    sequences: [],    // [{ id, label, rows: [ordered row ids] }]
+    seqIdx: 0,
+    pos: 0,           // index of the current frame inside the sequence
+    trail: 20,        // 0 = whole visited path
+    fps: 8,
+    dimOthers: true,
+    timer: null,
+    inspectTimer: null,
+  },
   playTimer: null,
   pollTimer: null,
   chartHandlers: new WeakMap(),
@@ -347,9 +361,9 @@ function renderHookHealth() {
     ["Off-diag corr RMS", fmt(g.offdiag_corr_rms, 3)],
     ["|Excess kurtosis|", fmt(g.mean_abs_excess_kurtosis, 2)],
     [
-      "SIGReg R_N (Eq. 4)",
+      "SIGReg R_N (Eq. 4, diag. SIGReg)",
       g.sigreg_rn != null
-        ? `${fmt(g.sigreg_rn, 2)} (Gauss ${fmt(gr?.sigreg_rn ?? g.sigreg_floor, 2)})`
+        ? `${fmt(g.sigreg_rn, 2)} (Ref. Gauss ${gr?.sigreg_rn != null ? fmt(gr.sigreg_rn, 2) : "—"})`
         : "—",
     ],
     [
@@ -549,7 +563,8 @@ function renderOverviewCharts() {
     setLegend(leg);
     const h = drawMultiLineChart(canvas, { labels: tLabels, series, yMin: 0, yMax: 1.05 });
     bindCanvasInteraction(canvas, h.hitTest, null);
-    footEl.textContent = `Finite-N Gaussian floor ≈ ${fmt(gRef.sigreg_floor, 2)} · Active R_N = ${fmt(gAct.sigreg_rn, 2)}, Final R_N = ${fmt(gRef.sigreg_rn, 2)} (lower = closer to N(0, I)).`;
+    const gaussRn = gRef?.gaussian_ref?.sigreg_rn;
+    footEl.textContent = `Diagnóstico SIGReg (no ordena regularizadores): Active R_N = ${fmt(gAct.sigreg_rn, 2)}, Final R_N = ${fmt(gRef.sigreg_rn, 2)}${gaussRn != null ? ` · Ref. Gaussiana mismo N,D = ${fmt(gaussRn, 2)}` : ""}.`;
   }
 
   // Always render Unbiased CKA matrix on the right
@@ -602,10 +617,17 @@ function renderProbeIntoLens() {
     res.folded_final && gap != null
       ? ` <span style="color:#a78bfa">· Folded info: kNN (${fmt(res.final_knn_score, 3)}) beats Linear (${fmt(res.final_score, 3)}) by +${fmt(gap, 3)}.</span>`
       : "";
+  const splitNote = res.grouped
+    ? ` <span class="muted">· CV grouped by episode (${res.n_groups} groups), nested α.</span>`
+    : ` <span class="muted">· CV per sample (no episode column: neighbouring frames can leak into kNN).</span>`;
+  if (res.ill_posed) {
+    footEl.innerHTML = `<span style="color:#f97316">Ill-posed probe:</span> the classes of <strong>${res.target}</strong> never appear in the training folds (e.g. the episode id itself under an episode-grouped split). Probe a state variable instead.`;
+    return;
+  }
   if (res.peak_layer && res.drop_to_final !== null && res.drop_to_final > 0.08) {
-    footEl.innerHTML = `<span style="color:#f97316">Hidden factor detected:</span> <strong>${res.target}</strong> peaks at <span class="mono">${res.peak_layer}</span> (${fmt(res.peak_score, 3)}) and drops by <strong>${fmt(res.drop_to_final, 3)}</strong> in final layer (${fmt(res.final_score, 3)}).${foldMsg}`;
+    footEl.innerHTML = `<span style="color:#f97316">Hidden factor detected:</span> <strong>${res.target}</strong> peaks at <span class="mono">${res.peak_layer}</span> (${fmt(res.peak_score, 3)}) and drops by <strong>${fmt(res.drop_to_final, 3)}</strong> in final layer (${fmt(res.final_score, 3)}).${foldMsg}${splitNote}`;
   } else if (res.peak_layer) {
-    footEl.innerHTML = `Peak decodability for <strong>${res.target}</strong> at <span class="mono">${res.peak_layer}</span> (${fmt(res.peak_score, 3)}) vs final ${fmt(res.final_score, 3)}${res.final_knn_score != null ? ` (kNN ${fmt(res.final_knn_score, 3)})` : ""}.${foldMsg}`;
+    footEl.innerHTML = `Peak decodability for <strong>${res.target}</strong> at <span class="mono">${res.peak_layer}</span> (${fmt(res.peak_score, 3)}) vs final ${fmt(res.final_score, 3)}${res.final_knn_score != null ? ` (kNN ${fmt(res.final_knn_score, 3)})` : ""}.${foldMsg}${splitNote}`;
   } else {
     footEl.textContent = "";
   }
@@ -936,6 +958,167 @@ function renderScatterForActiveLayer() {
       : "";
   byId("scatter-status").textContent =
     `${state.proj.method.toUpperCase()} ${p.dims}D${state.proj.align ? " · aligned" : ""}${evrText}`;
+  if (state.traj.active) renderTrajectory({ inspect: false });
+}
+
+/* ==================== TEMPORAL TRAJECTORY PLAYER ==================== */
+
+const TRAJ_GROUP_COLS = [
+  "episode", "episode_id", "episode_idx", "ep", "ep_id", "traj", "traj_id", "trajectory",
+  "trajectory_id", "sequence", "sequence_id", "seq_id", "video", "video_id", "clip_id",
+];
+const TRAJ_TIME_COLS = [
+  "t", "timestep", "time_step", "time", "frame", "frame_idx", "frame_id", "frame_index",
+  "step_in_episode", "t_idx",
+];
+
+function findMetaColumn(meta, candidates, n) {
+  const lower = new Map(Object.keys(meta || {}).map((k) => [k.toLowerCase(), k]));
+  for (const cand of candidates) {
+    const key = lower.get(cand);
+    if (key && Array.isArray(meta[key]) && meta[key].length === n) return key;
+  }
+  return null;
+}
+
+function ensureTrajectoryIndex() {
+  const n = state.projData?.n || state.run?.num_samples || 0;
+  const key = `${state.activeRunId}:${n}`;
+  if (state.traj.key === key && state.traj.sequences.length) return;
+  const meta = state.run?.metadata || {};
+  const groupCol = findMetaColumn(meta, TRAJ_GROUP_COLS, n);
+  const timeCol = findMetaColumn(meta, TRAJ_TIME_COLS, n);
+  const timeVals = timeCol ? meta[timeCol].map(Number) : null;
+  const useTime = timeVals && timeVals.every((v) => Number.isFinite(v));
+  const order = (rows) =>
+    useTime ? rows.slice().sort((a, b) => timeVals[a] - timeVals[b] || a - b) : rows;
+
+  let sequences;
+  if (groupCol) {
+    const byGroup = new Map();
+    meta[groupCol].forEach((g, row) => {
+      const k = String(g);
+      if (!byGroup.has(k)) byGroup.set(k, []);
+      byGroup.get(k).push(row);
+    });
+    sequences = [...byGroup.entries()].map(([id, rows]) => ({
+      id,
+      label: `${id} · ${rows.length} frames`,
+      rows: order(rows),
+    }));
+  } else {
+    sequences = [{ id: "all", label: `All rows (row order) · ${n}`, rows: Array.from({ length: n }, (_, i) => i) }];
+  }
+  Object.assign(state.traj, { key, groupCol, timeCol: useTime ? timeCol : null, sequences, seqIdx: 0, pos: 0 });
+
+  const sel = byId("traj-episode");
+  sel.innerHTML = "";
+  sequences.forEach((seq, i) => {
+    const opt = document.createElement("option");
+    opt.value = String(i);
+    opt.textContent = seq.label;
+    sel.appendChild(opt);
+  });
+  byId("traj-group-label").textContent = groupCol || "Sequence";
+}
+
+function currentTrajSequence() {
+  return state.traj.sequences[state.traj.seqIdx] || { rows: [] };
+}
+
+function renderTrajectory({ inspect = true } = {}) {
+  if (!viewer) return;
+  if (!state.traj.active) {
+    viewer.clearPath();
+    return;
+  }
+  ensureTrajectoryIndex(); // no-op unless the run / sample count changed
+  const seq = currentTrajSequence();
+  const last = Math.max(0, seq.rows.length - 1);
+  state.traj.pos = Math.min(Math.max(0, state.traj.pos), last);
+  const slider = byId("traj-slider");
+  slider.max = String(last);
+  slider.value = String(state.traj.pos);
+  byId("traj-episode").value = String(state.traj.seqIdx);
+  const row = seq.rows[state.traj.pos];
+  viewer.setCurrent(null);
+  viewer.setPath({
+    rows: seq.rows.slice(0, state.traj.pos + 1),
+    trail: state.traj.trail,
+    dimOthers: state.traj.dimOthers,
+  });
+  byId("traj-label").textContent = row === undefined
+    ? "—"
+    : `frame ${state.traj.pos + 1}/${seq.rows.length} · #${row}`;
+
+  const legend = byId("scatter-legend");
+  let note = legend.querySelector(".traj-note");
+  if (!note) {
+    note = document.createElement("span");
+    note.className = "traj-note";
+    legend.appendChild(note);
+  }
+  const trailTxt = state.traj.trail > 0 ? `last ${state.traj.trail} frames` : "whole path";
+  note.innerHTML = `<i class="traj-legend-bar"></i> older → current (${trailTxt}${state.traj.timeCol ? `, ordered by ${state.traj.timeCol}` : ""})`;
+
+  if (inspect && row !== undefined) {
+    // Light preview while playing (thumbnail + metadata); full inspector once it settles.
+    inspectSample(row, { light: true });
+    clearTimeout(state.traj.inspectTimer);
+    if (!state.traj.timer) {
+      state.traj.inspectTimer = setTimeout(() => inspectSample(row), 250);
+    }
+  }
+}
+
+function stopTrajectoryPlayback() {
+  if (state.traj.timer) clearInterval(state.traj.timer);
+  state.traj.timer = null;
+  byId("btn-play-traj").textContent = "▶";
+}
+
+function startTrajectoryPlayback() {
+  const seq = currentTrajSequence();
+  if (seq.rows.length < 2) return;
+  if (state.traj.pos >= seq.rows.length - 1) state.traj.pos = 0;
+  byId("btn-play-traj").textContent = "❚❚";
+  renderTrajectory();
+  state.traj.timer = setInterval(() => {
+    const rows = currentTrajSequence().rows;
+    if (state.traj.pos >= rows.length - 1) {
+      stopTrajectoryPlayback();
+      renderTrajectory();
+      return;
+    }
+    state.traj.pos += 1;
+    renderTrajectory();
+  }, 1000 / Math.max(1, state.traj.fps));
+}
+
+function setTrajectoryActive(active) {
+  state.traj.active = !!active;
+  byId("traj-dock").hidden = !state.traj.active;
+  byId("btn-traj").setAttribute("aria-pressed", state.traj.active ? "true" : "false");
+  if (!state.traj.active) {
+    stopTrajectoryPlayback();
+    byId("scatter-legend").querySelector(".traj-note")?.remove();
+    renderTrajectory();
+    if (viewer) viewer.setCurrent(state.selectedRow);
+    return;
+  }
+  ensureTrajectoryIndex();
+  // Start on the episode of the selected sample, if any.
+  if (state.selectedRow !== null) jumpTrajectoryToRow(state.selectedRow, { inspect: false });
+  renderTrajectory();
+}
+
+function jumpTrajectoryToRow(row, { inspect = true } = {}) {
+  const seqIdx = state.traj.sequences.findIndex((s) => s.rows.includes(row));
+  if (seqIdx < 0) return false;
+  state.traj.seqIdx = seqIdx;
+  state.traj.pos = state.traj.sequences[seqIdx].rows.indexOf(row);
+  if (inspect) renderTrajectory();
+  return true;
 }
 
 async function fetchProjections() {
@@ -971,17 +1154,28 @@ async function fetchProjections() {
   }
 }
 
-async function inspectSample(row) {
+async function inspectSample(row, { light = false } = {}) {
   state.selectedRow = row;
-  if (viewer) viewer.setCurrent(row);
+  if (viewer) viewer.setCurrent(state.traj.active ? null : row);
   byId("sample-empty").hidden = true;
   byId("sample-content").hidden = false;
-  byId("sample-title").textContent = `Sample #${row}`;
+  let title = `Sample #${row}`;
+  if (state.traj.active) {
+    const seq = currentTrajSequence();
+    const k = seq.rows.indexOf(row);
+    if (k >= 0) {
+      const grp = state.traj.groupCol ? `${state.traj.groupCol} ${seq.id} · ` : "";
+      title += ` · ${grp}frame ${k + 1}/${seq.rows.length}`;
+    }
+  }
+  byId("sample-title").textContent = title;
 
   const preview = byId("sample-preview");
+  // Reuse the thumbnail element so playback does not flicker between frames.
+  const oldImg = preview.querySelector("img.sample-thumb");
   preview.innerHTML = "";
   if (state.run?.has_images) {
-    const img = document.createElement("img");
+    const img = oldImg || document.createElement("img");
     img.className = "sample-thumb";
     img.src = runQuery(`/api/thumb/${row}`);
     img.alt = `Sample ${row}`;
@@ -1017,6 +1211,12 @@ async function inspectSample(row) {
   });
   preview.appendChild(metaBox);
 
+  if (light) {
+    byId("sample-neighbors-wrap").hidden = true;
+    byId("sample-token-wrap").hidden = true;
+    return;
+  }
+  if (state.selectedRow !== row) return;
   byId("sample-neighbors-wrap").hidden = false;
   byId("nb-loader").hidden = false;
   try {
@@ -1503,9 +1703,8 @@ function renderCompareCharts() {
       legEl.innerHTML;
     const h = drawMultiLineChart(canvas, { labels: tLabels, series, yMin: 0, yMax: 1.05 });
     bindCanvasInteraction(canvas, h.hitTest, null);
-    const floor = visible[0]?.r?.geometry?.[visible[0]?.r?.ref_layer]?.sigreg_floor;
     const rnParts = visible.map(({ r, label }) => `${label}: ${fmt(r.geometry?.[r.ref_layer]?.sigreg_rn, 2)}`);
-    footEl.textContent = `SIGReg R_N (finite-N floor ≈ ${fmt(floor, 2)}): ${rnParts.join(" · ")}`;
+    footEl.textContent = `R_N es un diagnóstico específico de SIGReg; compara solo contra la referencia Gaussiana del mismo N,D. ${rnParts.join(" · ")}`;
   } else if (lens === "robust") {
     titleEl.textContent = "Readout Noise Robustness: Score vs σ (Chen 2026 Thm 3 / Fig. 2B)";
     subEl.textContent = "Final-layer readout score under additive noise σ — distinguishes real task signal from fragile microscopic codes";
@@ -1680,12 +1879,20 @@ function renderCompareCharts() {
     const fin = pair.matched?.[pair.matched.length - 1];
     const strip = byId("cmp-pair-strip");
     strip.innerHTML = "";
+    const al = pair.alignment || {};
+    const chance1 = al.chance?.top1;
     const tiles = [
       ["Final Cross-CKA", fmt(fin?.cross?.unbiased_cka, 3)],
       [`R² (${nameX}→${nameY})`, fmt(fin?.cross?.r2_a_to_b, 2)],
       [`R² (${nameY}→${nameX})`, fmt(fin?.cross?.r2_b_to_a, 2)],
       ["kNN overlap", fmt(fin?.cross?.knn_overlap, 2)],
+      [
+        `Procrustes top-1, held-out${al.grouped ? " episodes" : ""}${chance1 != null ? ` (chance ${fmt(chance1, 3)})` : ""}`,
+        fmt(al.top1, 2),
+      ],
+      ["Isometry gap (ridge − rotation)", fmt(al.isometry_gap_top1, 2)],
     ];
+    if (al.state_err_top1 != null) tiles.push(["State error @top-1 (0 best · 1 random)", fmt(al.state_err_top1, 2)]);
     tiles.forEach(([k, v]) => {
       const el = document.createElement("div");
       el.className = "pair-mini";
@@ -2033,6 +2240,7 @@ function setMode(mode) {
     state.flow.playTimer = null;
     byId("btn-play-flow").textContent = "▶";
   }
+  if (mode !== "explore") stopTrajectoryPlayback();
   state.mode = mode;
   byId("view-hidden").hidden = mode !== "hidden";
   byId("view-flow").hidden = mode !== "flow";
@@ -2061,7 +2269,14 @@ function setMode(mode) {
     requestAnimationFrame(() => {
       if (!viewer) {
         viewer = createViewer(byId("viewer-canvas"), {
-          onPointClick: (row) => inspectSample(row),
+          onPointClick: (row) => {
+            if (state.traj.active && jumpTrajectoryToRow(row, { inspect: false })) {
+              stopTrajectoryPlayback();
+              renderTrajectory();
+            } else {
+              inspectSample(row);
+            }
+          },
         });
       } else {
         viewer.resize();
@@ -2571,6 +2786,43 @@ byId("btn-play-depth").addEventListener("click", () => {
   }, 800);
 });
 
+byId("btn-traj").addEventListener("click", () => setTrajectoryActive(!state.traj.active));
+byId("btn-traj-close").addEventListener("click", () => setTrajectoryActive(false));
+byId("btn-play-traj").addEventListener("click", () => {
+  if (state.traj.timer) {
+    stopTrajectoryPlayback();
+    renderTrajectory();
+  } else {
+    startTrajectoryPlayback();
+  }
+});
+byId("traj-slider").addEventListener("input", (e) => {
+  stopTrajectoryPlayback();
+  state.traj.pos = Number(e.target.value);
+  renderTrajectory();
+});
+byId("traj-episode").addEventListener("change", (e) => {
+  stopTrajectoryPlayback();
+  state.traj.seqIdx = Number(e.target.value);
+  state.traj.pos = 0;
+  renderTrajectory();
+});
+byId("traj-trail").addEventListener("change", (e) => {
+  state.traj.trail = Number(e.target.value);
+  renderTrajectory({ inspect: false });
+});
+byId("traj-speed").addEventListener("change", (e) => {
+  state.traj.fps = Number(e.target.value);
+  if (state.traj.timer) {
+    stopTrajectoryPlayback();
+    startTrajectoryPlayback();
+  }
+});
+byId("traj-dim").addEventListener("change", (e) => {
+  state.traj.dimOthers = e.target.checked;
+  renderTrajectory({ inspect: false });
+});
+
 byId("color-by").addEventListener("change", (e) => {
   state.colorBy = e.target.value;
   renderScatterForActiveLayer();
@@ -2590,6 +2842,17 @@ for (const [id, key, parse] of [
 window.addEventListener("keydown", (e) => {
   if (state.mode !== "explore") return;
   if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+  if (state.traj.active && (e.key === " " || e.key === "," || e.key === ".")) {
+    e.preventDefault();
+    if (e.key === " ") {
+      byId("btn-play-traj").click();
+    } else {
+      stopTrajectoryPlayback();
+      state.traj.pos += e.key === "." ? 1 : -1;
+      renderTrajectory();
+    }
+    return;
+  }
   const layers = state.summary?.layers || [];
   if (!layers.length) return;
   const cur = Math.max(0, layers.indexOf(state.activeLayer));

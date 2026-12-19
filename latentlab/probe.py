@@ -401,10 +401,57 @@ def _reduce_tensor_and_stats(
         if np.any(valid_b):
             cos_per_b = (sum_sq[valid_b] - valid_cnt[valid_b]) / denom[valid_b]
             stats["token_cosine_mean"] = float(np.mean(np.clip(cos_per_b, -1.0, 1.0)))
+        stats.update(_token_health_stats(tokens))
         if tokens.shape[1] <= max_tokens_map:
             token_map = np.ascontiguousarray(t_norms, dtype=np.float32)
 
     return np.ascontiguousarray(vec, dtype=np.float32), stats, token_map
+
+
+def _token_health_stats(tokens: np.ndarray, *, max_samples: int = 16) -> dict[str, float]:
+    """Token diversity beyond the per-sample shared offset.
+
+    A deterministic evenly spaced subset of rows (``max_samples``) is used instead of the
+    first rows: a canary ordered by episode would otherwise summarize only one episode.
+
+    - ``token_dc_fraction``: share of token energy carried by the per-sample mean token
+      (1 = all tokens identical, ~1/T for zero-mean independent tokens).
+    - ``token_residual_erank``: entropy effective rank of the tokens after subtracting that
+      mean token (0 when nothing is left). A high raw token cosine together with a high
+      residual erank means a large shared offset (DC), not over-smoothing.
+    """
+    if tokens.ndim != 3 or tokens.shape[1] < 2:
+        return {}
+    if tokens.shape[0] > max_samples:
+        idx = np.unique(
+            np.linspace(0, tokens.shape[0] - 1, num=int(max_samples)).astype(int)
+        )
+        sub = np.asarray(tokens[idx], dtype=np.float64)
+    else:
+        sub = np.asarray(tokens, dtype=np.float64)
+    mean_tok = sub.mean(axis=1, keepdims=True)
+    resid = sub - mean_tok
+    total = np.sum(sub * sub, axis=(1, 2))
+    dc = sub.shape[1] * np.sum(mean_tok[:, 0, :] ** 2, axis=1)
+    out: dict[str, float] = {}
+    valid = total > 1e-12
+    if not np.any(valid):
+        return out
+    out["token_dc_fraction"] = float(np.mean(np.clip(dc[valid] / total[valid], 0.0, 1.0)))
+    eranks: list[float] = []
+    for b in np.flatnonzero(valid):
+        r = resid[b]
+        energy = float(np.sum(r * r))
+        if energy <= 1e-10 * float(total[b]):
+            eranks.append(0.0)
+            continue
+        gram = r @ r.T if r.shape[0] <= r.shape[1] else r.T @ r
+        lam = np.clip(np.linalg.eigvalsh(gram), 0.0, None)
+        p = lam / max(float(lam.sum()), 1e-30)
+        p = p[p > 1e-15]
+        eranks.append(float(np.exp(-np.sum(p * np.log(p)))))
+    out["token_residual_erank"] = float(np.mean(eranks))
+    return out
 
 
 @dataclass
@@ -907,6 +954,8 @@ class LatentProbe:
                 "zero_activation_fraction",
                 "token_norm_max_ratio",
                 "token_cosine_mean",
+                "token_dc_fraction",
+                "token_residual_erank",
                 "residual_update_ratio",
                 "io_cosine",
                 "pre_bn_std_mean",

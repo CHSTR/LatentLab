@@ -14,6 +14,23 @@ def _parse_labeled_run(spec: str) -> tuple[str | None, Path]:
     return None, Path(spec).expanduser()
 
 
+def _add_alignment_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--group-col",
+        dest="group_col",
+        default=None,
+        help="Metadata column with episode ids for leakage-free alignment splits "
+        "(auto-detected: episode, episode_id, traj_id, ...).",
+    )
+    p.add_argument(
+        "--state-col",
+        dest="state_col",
+        nargs="+",
+        default=None,
+        help="Metadata column(s) with ground-truth state used to score retrieval errors.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="latentlab",
@@ -49,6 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--open", action="store_true", help="Open the browser automatically.")
+    _add_alignment_args(p_serve)
 
     p_demo = sub.add_parser(
         "demo",
@@ -95,6 +113,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_report.add_argument("--title", default=None, help="Report title.")
     p_report.add_argument("--probe-target", dest="probe_target", default=None, help="Metadata column for linear probe.")
+    p_report.add_argument(
+        "--probe-targets",
+        dest="probe_targets",
+        nargs="+",
+        default=None,
+        help="Several metadata columns to probe (e.g. agent_xy block_pose).",
+    )
+    _add_alignment_args(p_report)
+    p_report.add_argument(
+        "--align-ref",
+        dest="align_ref",
+        default=None,
+        help="Label of the reference run for the Procrustes alignment section (default: first control, else best run).",
+    )
+    p_report.add_argument(
+        "--no-align",
+        dest="align",
+        action="store_false",
+        help="Skip the cross-run Procrustes alignment section.",
+    )
     p_report.add_argument("--format", choices=("md", "json"), default="md")
     p_report.add_argument("--output", type=Path, default=None, help="Write report to file (stdout if omitted).")
     return parser
@@ -118,7 +156,15 @@ def main(argv: list[str] | None = None) -> int:
                 st = RunStore(path)
                 meta = st.read_meta()
                 named_runs.append((lbl or meta.get("name", path.name), st))
-            serve(runs=named_runs, title=args.title, host=args.host, port=args.port, open_browser=args.open)
+            serve(
+                runs=named_runs,
+                title=args.title,
+                host=args.host,
+                port=args.port,
+                open_browser=args.open,
+                group_col=args.group_col,
+                state_col=args.state_col,
+            )
             return 0
 
         if args.run is None:
@@ -143,7 +189,15 @@ def main(argv: list[str] | None = None) -> int:
                 if lbl is None and idx == 0 and args.label_b:
                     lbl = args.label_b
                 named_runs.append((lbl or m.get("name", path.name), st))
-            serve(runs=named_runs, title=args.title, host=args.host, port=args.port, open_browser=args.open)
+            serve(
+                runs=named_runs,
+                title=args.title,
+                host=args.host,
+                port=args.port,
+                open_browser=args.open,
+                group_col=args.group_col,
+                state_col=args.state_col,
+            )
             return 0
 
         serve(
@@ -153,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             open_browser=args.open,
+            group_col=args.group_col,
+            state_col=args.state_col,
         )
         return 0
 
@@ -260,7 +316,16 @@ def main(argv: list[str] | None = None) -> int:
             print("error: provide --run <dir> or --runs <label=dir ...>", file=sys.stderr)
             return 1
 
-        report = build_report(entries, title=args.title, probe_target=args.probe_target)
+        report = build_report(
+            entries,
+            title=args.title,
+            probe_target=args.probe_target,
+            probe_targets=args.probe_targets,
+            align=args.align,
+            group_col=args.group_col,
+            state_col=args.state_col,
+            align_ref=args.align_ref,
+        )
         text = json.dumps(report, indent=2) if args.format == "json" else report["markdown"]
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)

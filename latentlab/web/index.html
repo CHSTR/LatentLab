@@ -286,6 +286,8 @@
               <button type="button" class="seg-mini-btn active" data-dims="2">2D</button>
               <button type="button" class="seg-mini-btn" data-dims="3">3D</button>
             </div>
+            <button id="btn-traj" type="button" class="btn-icon" aria-pressed="false"
+              title="Play consecutive frames and trace their path in the projection">⟿ Trajectory</button>
           </div>
 
           <div class="explore-bar-right">
@@ -328,6 +330,40 @@
 
           <!-- Legend pill top-left -->
           <div id="scatter-legend" class="floating-legend" hidden></div>
+
+          <!-- Temporal trajectory player (consecutive frames of one episode) -->
+          <div id="traj-dock" class="traj-dock" role="region" aria-label="Trajectory player" hidden>
+            <button id="btn-play-traj" type="button" class="dock-play traj-play" title="Play frames (Space)">▶</button>
+            <label class="traj-field">
+              <span id="traj-group-label" class="muted">Episode</span>
+              <select id="traj-episode" aria-label="Episode"></select>
+            </label>
+            <input id="traj-slider" type="range" min="0" max="0" value="0" aria-label="Frame within episode">
+            <span id="traj-label" class="mono traj-label">—</span>
+            <label class="traj-field">
+              <span class="muted">Trail</span>
+              <select id="traj-trail" aria-label="Trail length">
+                <option value="5">5</option>
+                <option value="10">10</option>
+                <option value="20" selected>20</option>
+                <option value="0">all</option>
+              </select>
+            </label>
+            <label class="traj-field">
+              <span class="muted">Speed</span>
+              <select id="traj-speed" aria-label="Frames per second">
+                <option value="2">2 fps</option>
+                <option value="4">4 fps</option>
+                <option value="8" selected>8 fps</option>
+                <option value="16">16 fps</option>
+              </select>
+            </label>
+            <label class="traj-field traj-check" title="Dim the points that are not on the path">
+              <input id="traj-dim" type="checkbox" checked>
+              <span class="muted">Dim rest</span>
+            </label>
+            <button id="btn-traj-close" type="button" class="traj-close" title="Close trajectory player">×</button>
+          </div>
 
           <!-- Glassmorphic Depth Scrubber docked bottom-center -->
           <div class="depth-dock" role="region" aria-label="Layer depth scrubber">
