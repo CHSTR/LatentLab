@@ -117,6 +117,7 @@ class ObservatoryBackend:
         self._proj_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._probe_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._cmp_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._attention_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._max_cache = int(max_cache_entries)
 
     def _get_entry(self, run_id: str | None = None) -> RunEntry:
@@ -176,6 +177,90 @@ class ObservatoryBackend:
 
     def step_summary(self, step: int, run_id: str | None = None) -> dict[str, Any]:
         return self._get_entry(run_id).store.read_step_summary(int(step))
+
+    def attention(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Per-head CLS attention map at one sample/layer, normalized over patch keys."""
+        if not isinstance(body, dict):
+            raise ValueError("body must be a JSON object")
+        entry = self._get_entry(body.get("run_id"))
+        step = _strict_int(body["step"], "step")
+        layer = str(body.get("layer", ""))
+        row = _strict_int(body["row"], "row")
+        if not layer:
+            raise ValueError("layer is required")
+        summary = entry.store.read_step_summary(step)
+        n_samples = int(summary.get("num_samples") or 0)
+        if row < 0 or row >= n_samples:
+            raise ValueError(f"row {row} out of range [0, {n_samples})")
+        att_info = (summary.get("attention_layers") or {}).get(layer)
+        if not att_info:
+            raise KeyError(f"No stored attention for layer {layer!r} at step {step}")
+        layout = dict(att_info.get("layout") or {})
+        grid = layout.get("grid")
+        if layout.get("kind") != "grid" or not grid or len(grid) != 2:
+            raise ValueError(f"Layer {layer!r} has no grid attention layout")
+        gh, gw = int(grid[0]), int(grid[1])
+        prefix = int(layout.get("num_prefix") or 0)
+        meta = entry.store.read_meta()
+        cache_key = (
+            entry.id, step, layer, summary.get("timestamp"), meta.get("updated_at"),
+        )
+        with self._lock:
+            cached = self._attention_cache.get(cache_key)
+            if cached is not None:
+                self._attention_cache.move_to_end(cache_key)
+        if cached is None:
+            query0 = entry.store.load_attention_query0(step, layer)
+            if query0 is None:
+                raise KeyError(f"No attention map stored for layer {layer!r} at step {step}")
+            query0 = np.asarray(query0, dtype=np.float32)
+            if query0.ndim != 3 or query0.shape[0] != n_samples:
+                raise ValueError(f"Malformed stored attention for layer {layer!r}")
+            expected_tokens = prefix + gh * gw
+            if query0.shape[-1] != expected_tokens:
+                raise ValueError(
+                    f"Attention token count {query0.shape[-1]} != layout {expected_tokens}"
+                )
+            mask_enrichment = None
+            masks = entry.store.load_masks()
+            if masks:
+                from latentlab.spatial import cls_attention_on_masks
+
+                mask_enrichment = cls_attention_on_masks(
+                    query0, masks, layout, groups=self._groups_for(entry), n_boot=100,
+                )
+            cached = {
+                "query0": query0,
+                "layout": layout,
+                "head_stats": dict(att_info.get("head_stats") or {}),
+                "mask_enrichment": mask_enrichment,
+            }
+            with self._lock:
+                self._cache_put(self._attention_cache, cache_key, cached)
+
+        query_row = cached["query0"][row]  # [H, T]
+        heads, tokens = int(query_row.shape[0]), int(query_row.shape[1])
+        patch = query_row[:, prefix : prefix + gh * gw]
+        denom = np.clip(patch.sum(axis=1, keepdims=True), 1e-12, None)
+        maps = (patch / denom).astype(float).tolist()
+        prefix_mass = (
+            query_row[:, :prefix].sum(axis=1).astype(float).tolist()
+            if prefix > 0 else [0.0] * heads
+        )
+        return {
+            "run_id": entry.id,
+            "step": step,
+            "layer": layer,
+            "row": row,
+            "num_samples": n_samples,
+            "heads": heads,
+            "layout": cached["layout"],
+            "tokens": tokens,
+            "maps": maps,
+            "prefix_mass": prefix_mass,
+            "head_stats": cached["head_stats"],
+            "mask_enrichment": cached["mask_enrichment"],
+        }
 
     def compare_layers(self, body: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(body, dict):
@@ -792,6 +877,8 @@ class ObservatoryBackend:
             group_col=body.get("group_col") or self.group_col,
             state_col=body.get("state_col") or self.state_col,
             align_ref=body.get("align_ref") or None,
+            spatial=bool(body.get("spatial", True)),
+            grid_cells=int(body.get("grid_cells", 4)),
         )
 
     def thumb_bytes(self, sample_idx: int, run_id: str | None = None) -> bytes | None:
@@ -915,6 +1002,9 @@ def make_handler(backend: ObservatoryBackend):
                     return
                 if path == "/api/compare_multi_factors":
                     self._send_json(200, backend.compare_multi_factors_api(body))
+                    return
+                if path == "/api/attention":
+                    self._send_json(200, backend.attention(body))
                     return
                 if path == "/api/report":
                     self._send_json(200, backend.report_api(body))
