@@ -20,6 +20,7 @@
         <button id="tab-hidden" type="button" class="seg-btn active" role="tab" aria-selected="true">Overview</button>
         <button id="tab-flow" type="button" class="seg-btn" role="tab" aria-selected="false">Flow</button>
         <button id="tab-explore" type="button" class="seg-btn" role="tab" aria-selected="false">Explore</button>
+        <button id="tab-attention" type="button" class="seg-btn" role="tab" aria-selected="false">Attention</button>
         <button id="tab-training" type="button" class="seg-btn" role="tab" aria-selected="false">Training</button>
         <button id="tab-compare" type="button" class="seg-btn" role="tab" aria-selected="false" hidden>Compare A vs B</button>
       </nav>
@@ -420,7 +421,100 @@
       </aside>
     </main>
 
-    <!-- WORKSPACE 3: TRAINING EVOLUTION (STEP x DEPTH) -->
+    <!-- WORKSPACE 3: ATTENTION (CLS MAPS, HEADS & BLOCK SUMMARY) -->
+    <main id="view-attention" class="page-scroll" hidden>
+      <div class="container attention-layout">
+        <section class="card attention-toolbar">
+          <div class="attention-controls">
+            <label class="field-inline">
+              <span class="field-label">Bloque</span>
+              <select id="attention-layer" class="select-compact" aria-label="Attention block"></select>
+            </label>
+            <div class="attention-sample-controls">
+              <span class="field-label">Muestra</span>
+              <button id="btn-attn-prev" type="button" class="btn-icon" title="Previous sample">←</button>
+              <input id="attention-row" type="number" min="0" step="1" value="0" class="attention-row-input" aria-label="Sample index">
+              <button id="btn-attn-next" type="button" class="btn-icon" title="Next sample">→</button>
+              <span id="attention-row-total" class="muted mono">/ —</span>
+            </div>
+            <div class="attention-head-picker">
+              <span class="field-label">Cabeza</span>
+              <div id="attention-head-tabs" class="attention-head-tabs" role="tablist" aria-label="Attention head"></div>
+            </div>
+            <label class="field-inline">
+              <span class="field-label">Overlay</span>
+              <input id="attention-alpha" type="range" min="0.15" max="0.95" step="0.05" value="0.6" aria-label="Overlay opacity">
+            </label>
+          </div>
+          <div id="attention-meta" class="attention-meta muted mono"></div>
+        </section>
+
+        <section id="attention-empty" class="card empty-card" hidden>
+          <div class="empty-icon">◎</div>
+          <h2 class="card-title">Sin mapas de atención en este step</h2>
+          <p id="attention-empty-text" class="muted">Registra tokens/atención con <code class="mono">LatentProbe(capture_attention=True)</code> o cambia de run/step.</p>
+        </section>
+
+        <section id="attention-content" class="attention-content">
+          <div class="attention-grid">
+            <article class="card attention-overlay-card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-title">Atención del CLS sobre la muestra</h2>
+                  <p id="attention-overlay-sub" class="card-sub">Mapa 14×14 de atención a patches (media de cabezas o cabeza seleccionada)</p>
+                </div>
+              </div>
+              <div class="attention-stage relative-box">
+                <canvas id="chart-attention-overlay" class="attention-canvas"></canvas>
+                <div id="attention-loader" class="panel-loader compact" hidden>
+                  <div class="orbital-spinner sm"></div>
+                  <span>Cargando atención…</span>
+                </div>
+              </div>
+              <div id="attention-overlay-foot" class="card-foot muted"></div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-title">Cabezas de atención</h2>
+                  <p class="card-sub">Clic en una cabeza para inspeccionarla en el mapa principal</p>
+                </div>
+              </div>
+              <div class="attention-stage small">
+                <canvas id="chart-attention-heads" class="attention-canvas"></canvas>
+              </div>
+              <div id="attention-masks-table" class="meta-table attention-stat-table"></div>
+            </article>
+          </div>
+
+          <div class="attention-grid attention-grid-bottom">
+            <article class="card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-title">Estadísticas por bloque</h2>
+                  <p class="card-sub">Entropía de la fila CLS, masa en prefijo y redundancia (agregado del canary)</p>
+                </div>
+              </div>
+              <div class="attention-stage small">
+                <canvas id="chart-attention-blocks" class="attention-canvas"></canvas>
+              </div>
+            </article>
+            <article class="card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-title">Estadísticas por cabeza</h2>
+                  <p class="card-sub">Medias sobre el canary para el bloque seleccionado</p>
+                </div>
+              </div>
+              <div id="attention-head-table" class="attention-stat-table"></div>
+            </article>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- WORKSPACE 4: TRAINING EVOLUTION (STEP x DEPTH) -->
     <main id="view-training" class="page-scroll" hidden>
       <div class="container">
         <section id="training-empty" class="card empty-card" hidden>

@@ -38,6 +38,7 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/charts.js": ("charts.js", "text/javascript; charset=utf-8"),
     "/flow.js": ("flow.js", "text/javascript; charset=utf-8"),
     "/viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
+    "/attention.js": ("attention.js", "text/javascript; charset=utf-8"),
     "/vendor/three.module.js": ("vendor/three.module.js", "text/javascript; charset=utf-8"),
     "/vendor/OrbitControls.js": ("vendor/OrbitControls.js", "text/javascript; charset=utf-8"),
 }
