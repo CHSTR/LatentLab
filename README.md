@@ -129,6 +129,14 @@ store.log_step(0, {"block_1": arr1, "block_4": arr4, "Z": arr_z})
 serve(store)
 ```
 
+## Unreleased: token-level diagnostics
+
+- **Spatial probes**: `LatentProbe(capture_token_layers="auto")` or `store.log_step(tokens=...)` stores PCA-reduced patch tokens per layer (ViT `[N,T,D]` with CLS/register prefix, or CNN `[N,C,H,W]`). The report compares `pooled` vs `patch_mean` vs a `grid` readout with paired episode-bootstrap CIs, per layer, and flags `spatial_not_pooled` (information present in patches but lost by the readout).
+- **Pixel positive control**: the same grouped probe on 32×32 thumbnails of the canary; flags `not_extracted` and `no_signal_anywhere`.
+- **Attention per block**: `capture_attention=True` recomputes attention from the q/k projections (HF ViT transformers <5 and ≥5, timm, `nn.MultiheadAttention`) without changing the model or needing `output_attentions`. Per head: normalized entropy, CLS-row entropy, prefix/sink mass, attended distance, head redundancy.
+- **CLS attention on objects**: `store.set_masks({...})` with free names (`latentlab.masks` builds them from colors, points or boxes); the report gives per-head enrichment with episode CIs and flags `cls_attends_object` / `cls_ignores_object`.
+- CLI: `report --no-spatial --grid-cells N`. See GUIDE §2.H.
+
 ## Changes in 0.2.1
 
 - New `procrustes_retrieval` (held-out, episode-grouped Procrustes retrieval with chance, permuted null, isometry gap, state-space error) wired into `compare_runs`, the server pair inspector, the UI and the report.

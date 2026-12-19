@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from latentlab.report_spatial import compute_spatial_section, render_spatial_section
 from latentlab.metrics import (
     _infer_probe_task,
     bootstrap_layer_geometry,
@@ -1291,6 +1292,8 @@ def _render_markdown(report: dict[str, Any]) -> str:
     if alignment and alignment.get("rows"):
         lines.extend(_render_alignment_section(alignment, sec))
 
+    lines.extend(render_spatial_section(report.get("spatial"), sec))
+
     # Cross-run highlights (descriptive; probes/outcomes decide)
     highlights = report.get("highlights") or []
     if highlights:
@@ -1851,8 +1854,14 @@ def build_report(
     group_col: str | None = None,
     state_col: str | Sequence[str] | None = None,
     align_ref: str | None = None,
+    spatial: bool = True,
+    grid_cells: int = 4,
 ) -> dict[str, Any]:
     """Generate a structured outcome-first JSON + Markdown diagnostic report across 1 or N runs.
+
+    With ``spatial=True`` adds a positive control from pixel thumbnails, spatial probes on stored
+    tokens (pooled vs patch mean vs ``grid_cells x grid_cells`` grid) and attention-per-block
+    diagnostics (head shape and, with object masks, CLS attention on each object).
 
     With ``align=True`` and >= 2 runs, adds held-out Procrustes retrieval of every run against a
     reference run (``align_ref`` label, else the first control, else the best trained run).
@@ -1911,6 +1920,17 @@ def build_report(
             align_ref=align_ref,
         )
         if align and len(runs) >= 2
+        else None
+    )
+    spatial_sec = (
+        compute_spatial_section(
+            runs,
+            lambda run: entry_of[id(run)].store,
+            targets=resolved_targets,
+            group_col=group_col,
+            grid_cells=grid_cells,
+        )
+        if spatial
         else None
     )
     # Align probe error arrays by sample using the episode column of the primary metadata.
@@ -2061,6 +2081,7 @@ def build_report(
         "disabled_diagnostics": disabled,
         "highlights": highlights,
         "alignment": alignment,
+        "spatial": spatial_sec,
         "runs": runs,
     }
     report["markdown"] = _render_markdown(report)

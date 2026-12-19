@@ -454,6 +454,47 @@ def _token_health_stats(tokens: np.ndarray, *, max_samples: int = 16) -> dict[st
     return out
 
 
+def _tensor_tokens(tensor: Any) -> np.ndarray | None:
+    """Raw tokens [B, T, D] (float16) from a [B, T, D] sequence or a [B, C, H, W] feature map."""
+    if tensor.ndim == 3:
+        return tensor.detach().float().cpu().numpy().astype(np.float16)
+    if tensor.ndim == 4:
+        arr = tensor.detach().float().cpu().numpy()
+        b, c, h, w = arr.shape
+        return np.transpose(arr, (0, 2, 3, 1)).reshape(b, h * w, c).astype(np.float16)
+    return None
+
+
+def _layout_from(token_layout: Mapping[str, Any] | None, layer: str, num_tokens: int) -> dict[str, Any]:
+    from latentlab.spatial import infer_token_layout
+
+    spec: Mapping[str, Any] = {}
+    if token_layout:
+        if isinstance(token_layout.get(layer), Mapping):
+            spec = token_layout[layer]
+        elif "grid" in token_layout or "num_prefix" in token_layout:
+            spec = token_layout
+    return infer_token_layout(num_tokens, grid=spec.get("grid"), num_prefix=spec.get("num_prefix"))
+
+
+def _merged_layout(
+    declared: Mapping[str, Any] | None, hook_stats: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any] | None:
+    """Per-layer layouts: CNN feature maps know their grid; declared layouts take precedence."""
+    out: dict[str, Any] = {}
+    for layer, st in hook_stats.items():
+        grid = st.get("spatial_grid")
+        if grid and len(grid) == 2:
+            out[layer] = {"grid": [int(grid[0]), int(grid[1])], "num_prefix": 0}
+    if declared:
+        if "grid" in declared or "num_prefix" in declared:
+            for layer in list(hook_stats.keys()):
+                out.setdefault(layer, dict(declared))
+        else:
+            out.update({k: dict(v) for k, v in declared.items() if isinstance(v, Mapping)})
+    return out or None
+
+
 @dataclass
 class CaptureResult:
     layers: list[str]
@@ -464,6 +505,9 @@ class CaptureResult:
     grad_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
     grad_meta: dict[str, Any] = field(default_factory=dict)
     output: Any = None
+    tokens: dict[str, np.ndarray] = field(default_factory=dict)
+    attention_q0: dict[str, np.ndarray] = field(default_factory=dict)
+    attention_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class LatentProbe:
@@ -490,7 +534,22 @@ class LatentProbe:
         capture_output: bool = True,
         output_name: str = "output",
         max_auto_layers: int = 32,
+        capture_token_layers: str | Sequence[str] | None = None,
+        capture_attention: bool = False,
+        token_layout: Mapping[str, Any] | None = None,
     ) -> None:
+        """
+        Token-level options (off by default; memory grows with N x T x D per layer):
+
+        - ``capture_token_layers``: ``"auto"`` (every hooked layer with a token/spatial axis) or
+          a list of layer names whose raw tokens are kept for spatial probes.
+        - ``capture_attention``: recompute per-head attention maps for every hooked block that
+          contains a supported attention module (HF ``query/key``, timm ``qkv``,
+          ``q_proj/k_proj``, ``nn.MultiheadAttention``). Per-head statistics are computed per
+          batch; only the first-query (CLS) rows are kept.
+        - ``token_layout``: {"num_prefix": int, "grid": [gh, gw]} (or per layer) when the token
+          count does not reveal it (non-square images, several views, extra tokens).
+        """
         self._torch = _import_torch()
         self.model = model
         self.pool = pool
@@ -506,6 +565,9 @@ class LatentProbe:
             include_norms=include_norms,
             max_auto_layers=max_auto_layers,
         )
+        self.capture_token_layers = capture_token_layers
+        self.capture_attention = bool(capture_attention)
+        self.token_layout = dict(token_layout) if token_layout else None
 
     def model_info(self) -> dict[str, Any]:
         total_params = int(sum(p.numel() for p in self.model.parameters()))
@@ -557,6 +619,15 @@ class LatentProbe:
         inner_bn_stats: dict[str, dict[str, Any]] = {}
         token_maps: dict[str, np.ndarray] = {}
         handles: list[Any] = []
+        kept_tokens: dict[str, np.ndarray] = {}
+        attn_q0: dict[str, np.ndarray] = {}
+        attn_stats: dict[str, dict[str, Any]] = {}
+        if self.capture_token_layers == "auto":
+            token_layer_set = set(self.target_layers)
+        elif self.capture_token_layers:
+            token_layer_set = set(self.capture_token_layers)
+        else:
+            token_layer_set = set()
 
         need_grad = losses_fn is not None
         live_tensors: dict[str, Any] = {}
@@ -664,6 +735,10 @@ class LatentProbe:
                 hook_stats[name] = stats
                 if tmap is not None:
                     token_maps[name] = tmap
+                if name in token_layer_set:
+                    tok = _tensor_tokens(tensor)
+                    if tok is not None:
+                        kept_tokens[name] = tok
 
                 tensor_id_to_layer[id(tensor)] = name
                 if need_grad:
@@ -686,6 +761,33 @@ class LatentProbe:
                     inner_bn_stats[parent_name] = bn_diag
 
             return _bn_hook
+
+        if self.capture_attention:
+            from latentlab.attention import compute_attention, find_attention_modules
+            from latentlab.spatial import attention_head_stats
+
+            attn_map = find_attention_modules(self.model, self.target_layers, torch)
+
+            def make_attn_hook(block: str, kind: str):
+                def _attn_hook(mod: Any, args: tuple, kwargs: dict, _out: Any) -> None:
+                    probs = compute_attention(mod, kind, args, kwargs, torch)
+                    if probs is None:
+                        return
+                    arr = probs.detach().float().cpu().numpy()
+                    layout = _layout_from(self.token_layout, block, arr.shape[-1])
+                    st = attention_head_stats(arr, layout)
+                    st["layout"] = layout
+                    st["attention_module"] = attn_map[block][0]
+                    st["kind"] = kind
+                    attn_stats[block] = st
+                    attn_q0[block] = arr[:, :, 0, :].astype(np.float16)
+
+                return _attn_hook
+
+            for block, (mod_name, kind) in attn_map.items():
+                handles.append(
+                    named[mod_name].register_forward_hook(make_attn_hook(block, kind), with_kwargs=True)
+                )
 
         target_set = set(self.target_layers)
         for name in self.target_layers:
@@ -890,6 +992,9 @@ class LatentProbe:
             grad_stats=grad_stats,
             grad_meta=grad_meta,
             output=out,
+            tokens=kept_tokens,
+            attention_q0=attn_q0,
+            attention_stats=attn_stats,
         )
 
     def capture_loader(
@@ -905,6 +1010,9 @@ class LatentProbe:
         acc_acts: dict[str, list[np.ndarray]] = {}
         acc_tmaps: dict[str, list[np.ndarray]] = {}
         acc_stats: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        acc_tokens: dict[str, list[np.ndarray]] = {}
+        acc_q0: dict[str, list[np.ndarray]] = {}
+        acc_attn_stats: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         first_graph: dict[str, Any] | None = None
         collected = 0
 
@@ -935,6 +1043,12 @@ class LatentProbe:
                     acc_tmaps.setdefault(layer, []).append(res.token_maps[layer][:take])
                 if layer in res.hook_stats:
                     acc_stats.setdefault(layer, []).append((take, res.hook_stats[layer]))
+                if layer in res.tokens:
+                    acc_tokens.setdefault(layer, []).append(res.tokens[layer][:take])
+                if layer in res.attention_q0:
+                    acc_q0.setdefault(layer, []).append(res.attention_q0[layer][:take])
+                if layer in res.attention_stats:
+                    acc_attn_stats.setdefault(layer, []).append((take, res.attention_stats[layer]))
             collected += take
 
         merged_acts = {
@@ -973,13 +1087,27 @@ class LatentProbe:
                     base[key] = float(sum(w * v for w, v in vals) / max(w_sum, 1.0))
             merged_stats[layer] = base
 
+        from latentlab.spatial import aggregate_head_stats
+
         final_order = [layer for layer in order if layer in merged_acts]
+        n_batches = {layer: len(chunks) for layer, chunks in acc_acts.items()}
         return CaptureResult(
             layers=final_order,
             activations=merged_acts,
             hook_stats=merged_stats,
             token_maps=merged_tmaps,
             graph=first_graph,
+            tokens={
+                layer: np.concatenate(chunks, axis=0)
+                for layer, chunks in acc_tokens.items()
+                if len(chunks) == n_batches.get(layer)
+            },
+            attention_q0={
+                layer: np.concatenate(chunks, axis=0)
+                for layer, chunks in acc_q0.items()
+                if len(chunks) == n_batches.get(layer)
+            },
+            attention_stats={layer: aggregate_head_stats(items) for layer, items in acc_attn_stats.items()},
         )
 
     def log_step(
@@ -1030,4 +1158,8 @@ class LatentProbe:
             grad_meta=res.grad_meta or None,
             scalars=scalars,
             ref_layer=ref_layer,
+            tokens=res.tokens or None,
+            attention=res.attention_q0 or None,
+            attention_stats=res.attention_stats or None,
+            token_layout=_merged_layout(self.token_layout, res.hook_stats),
         )

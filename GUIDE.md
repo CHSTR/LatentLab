@@ -162,6 +162,62 @@ Protocolo (`metrics.procrustes_retrieval`): split ajuste/test (por episodio si h
 
 Dónde aparece: columnas `procrustes_*` por capa en `compare_runs` (y su campo `alignment` para la capa final, con veredictos `shared_geometry`, `no_shared_geometry`, `non_isometric_alignment`), las tarjetas del *Head-to-Head Pair* en `Compare`, y la sección **Alineación entre corridas** del reporte.
 
+
+### H. Información espacial y atención por bloque (tokens, no solo el vector pooled)
+
+Pregunta: **¿la variable no está en el encoder, o está en los patches y el readout (CLS/mean) la pierde?** Un probe sobre `H` pooled no distingue ambos casos. Esta sección sí, con tres piezas que no dependen del dataset (PushT, TwoRoom, Cube, …):
+
+| Pieza | Qué mide | En qué fijarse |
+|---|---|---|
+| **Control positivo de píxeles** | R² del mismo probe agrupado sobre PCA de miniaturas 32×32 del canary. | Si los píxeles predicen el objetivo y ninguna capa lo hace → `not_extracted` (el encoder lo descarta). Si **nadie** lo predice, ni píxeles ni capas → `no_signal_anywhere`: revisa el objetivo antes de culpar al modelo. Es un control débil para objetos diminutos (32 px). |
+| **Probe espacial** (`pooled` / `patch_mean` / `grid`) | Por capa con tokens: el vector pooled del pipeline, el promedio de patches y los patches promediados en una grilla `g×g` (`--grid-cells`, 4 por defecto) y concatenados. Tokens reducidos por PCA (16 dims) antes de guardar. | `grid − pooled` con IC pareado por episodio. Si es > 0 con IC que excluye 0 → `spatial_not_pooled`: **la información existe en los patches pero el readout no la recoge**. Ese caso se corrige en el pooling/regularizador, no en el encoder. La tabla *por profundidad* muestra en qué bloque aparece y dónde se pierde. |
+| **Forma de la atención por bloque** | Por cabeza: entropía normalizada (1 = uniforme), entropía de la fila del CLS, masa hacia tokens prefijo (*sinks*), distancia media atendida en celdas (y normalizada por la diagonal) y redundancia entre cabezas. | Entropía ≈ 1 en todas las cabezas tras entrenar = atención que no discrimina. Masa prefijo alta = cabezas "aparcadas" en el CLS/registros. Redundancia ≈ 1 = cabezas duplicadas. |
+| **Atención del CLS sobre objetos** | Masa de la fila del CLS sobre los patches de una máscara, dividida por el área de la máscara (*enrichment*; 1 = lo que daría atención uniforme), por cabeza, con IC bootstrap por episodio. | `cls_attends_object` si la mejor cabeza tiene IC > 1.5; `cls_ignores_object` si todas tienen IC < 1.2. Atención no es explicación: que el CLS mire el bloque no prueba que use su orientación; crúzalo con el probe espacial. |
+
+**Cómo activarlo.** Con `LatentProbe`:
+
+```python
+probe = LatentProbe(
+    model, layers=[...], pool="cls",
+    capture_token_layers="auto",   # o una lista de capas; guarda tokens [N,T,D] → PCA [N,T,16]
+    capture_attention=True,        # recalcula softmax(q kᵀ) desde las proyecciones; no modifica el modelo
+    token_layout=None,             # inferido: prefijo (CLS/registros) + grilla cuadrada
+)
+```
+
+Si escribes tu propio script con `store.log_step`, pasa los tokens y, si los tienes, los mapas de atención:
+
+```python
+store.log_step(step, activations,                      # lo de siempre ([N,D] pooled por capa)
+               tokens={"encoder.layers.5": toks},        # [N,T,D] con CLS incluido, o [N,C,H,W] de una CNN
+               attention={"encoder.layers.5": attn},     # [N,H,T,T] (o solo la fila del CLS [N,H,T])
+               token_layout={"encoder.layers.5": {"grid": [14, 14], "num_prefix": 1}})  # opcional
+```
+
+Para obtener `attn` sin `output_attentions` (los kernels SDPA/Flash nunca materializan los pesos): `latentlab.attention.find_attention_modules(model, block_names, torch)` y `compute_attention(module, kind, args, kwargs, torch)` dentro de un forward hook con `with_kwargs=True`. Soporta `nn.MultiheadAttention`, ViT de HF (`query/key` en transformers < 5 y `q_proj/k_proj` en ≥ 5) y timm (`qkv`, con `q_norm/k_norm`). **No soporta** RoPE, sesgos relativos, ALiBi ni máscaras de atención: ahí pasa tú los pesos.
+
+**Máscaras (nombres libres, una por objeto).** Se guardan una sola vez con el canary:
+
+```python
+from latentlab.masks import masks_from_colors, masks_from_points, masks_from_boxes
+# PushT: colores fijos del renderer (ajusta tol si hay antialiasing)
+store.set_masks(masks_from_colors(images_uint8, {"agent": (65, 105, 225), "block": (119, 136, 153)}, tol=40))
+# TwoRoom: agente desde su posición (normalizada 0–1) y muros por caja
+store.set_masks({"agent": masks_from_points(agent_xy, (H, W), radius=0.05),
+                 "door": masks_from_boxes(door_boxes, (H, W))})
+# Cube: caja 2D proyectada del cubo, o la máscara de segmentación del simulador
+store.set_masks({"cube": masks_from_boxes(cube_boxes, (H, W))})
+```
+
+Los colores de arriba son ejemplos: verifica los de tu renderer con un frame. Sin máscaras, la sección muestra la forma de la atención pero no el enrichment.
+
+**Trampas:**
+- **Layout.** La inferencia prueba 0, 1, 5 y 2 tokens prefijo con una grilla cuadrada. Imágenes no cuadradas, varias vistas o tokens de acción/tiempo concatenados necesitan `token_layout` explícito; si no, la capa cae a `sequence` y no hay grilla ni enrichment.
+- **Memoria.** Tokens PCA en float16: N×T×16×2 bytes por capa (≈ 3 MB para N=512, T=197). La atención solo guarda la fila del CLS y las estadísticas.
+- **Step 0.** Un ViT sin entrenar ya tiene información espacial en los patches (embeddings posicionales + proyección de píxeles). La diferencia con esa fila es lo que cuenta; los avisos excluyen las corridas `step 0`.
+- **Dimensión.** La grilla tiene `g²×16` features y el promedio de patches 16. Si la capa no tiene vector pooled guardado, el *pooled* es el CLS en PCA-16. Ridge con α por CV anidada limita la ventaja de tener más features, pero la comparación más limpia para "¿importa dónde?" es `grid` vs `patch_mean` (misma información, con y sin posición).
+- `--no-spatial` desactiva toda la sección.
+
 ---
 
 ## 3. Cómo leer la pestaña `Flow` en 2 segundos

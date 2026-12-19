@@ -74,6 +74,9 @@ class RunStore:
           step_00000000/
             activations.npz            (layer_name -> float32 [N, D])
             token_maps.npz             (optional, layer_name -> float32 [N, T])
+            tokens.npz                 (optional, layer -> float16 [N, T, k] PCA token coefficients)
+            attention.npz              (optional, layer -> float16 [N, heads, T] first-query rows)
+        masks.npz                      (optional, object name -> uint8 [N, H, W] coverage 0-255)
             summary.json               (precomputed geometry, CKA, hidden variance, anomalies)
     """
 
@@ -172,6 +175,59 @@ class RunStore:
     def _step_dir(self, step: int) -> Path:
         return self.steps_dir / f"step_{int(step):08d}"
 
+    def set_masks(self, masks: Mapping[str, np.ndarray]) -> None:
+        """Attach per-sample object masks {name: [N, H, W]} (bool or [0, 1] coverage).
+
+        Any environment: names are free ("agent", "block", "wall", "cube", ...). They are
+        downsampled to each layer's patch grid for the attention-on-object diagnostics.
+        """
+        meta = self.read_meta()
+        n = int(meta.get("num_samples") or 0)
+        payload: dict[str, np.ndarray] = {}
+        for name, m in masks.items():
+            arr = np.asarray(m)
+            if arr.ndim != 3:
+                raise ValueError(f"mask {name!r} must be [N, H, W], got {arr.shape}")
+            if n and arr.shape[0] != n:
+                raise ValueError(f"mask {name!r} has {arr.shape[0]} rows, expected {n}")
+            cov = arr.astype(np.float32)
+            if cov.max() > 1.0:
+                cov = cov / 255.0
+            payload[str(name)] = np.rint(np.clip(cov, 0.0, 1.0) * 255.0).astype(np.uint8)
+        tmp = self.root / f"masks.{os.getpid()}.tmp.npz"
+        np.savez_compressed(tmp, **payload)
+        os.replace(tmp, self.root / "masks.npz")
+        meta["masks"] = sorted(payload.keys())
+        meta["updated_at"] = time.time()
+        _atomic_write_json(self.run_path, meta)
+
+    def load_masks(self) -> dict[str, np.ndarray]:
+        """Object masks as float32 coverage in [0, 1] ({} if none were attached)."""
+        path = self.root / "masks.npz"
+        if not path.exists():
+            return {}
+        with np.load(path, allow_pickle=False) as archive:
+            return {k: archive[k].astype(np.float32) / 255.0 for k in archive.files}
+
+    def load_thumbnails(self) -> np.ndarray | None:
+        """All sample thumbnails as uint8 [N, h, w, 3], or None if images were not attached."""
+        meta = self.read_meta()
+        n = int(meta.get("num_samples") or 0)
+        if not meta.get("has_images") or n <= 0:
+            return None
+        imgs = []
+        for idx in range(n):
+            path = self.thumb_path(idx)
+            if path is None:
+                return None
+            with Image.open(path) as im:
+                imgs.append(np.asarray(im.convert("RGB")))
+        shapes = {im.shape for im in imgs}
+        if len(shapes) != 1:
+            target = min(shapes)
+            imgs = [np.asarray(Image.fromarray(im).resize((target[1], target[0]))) for im in imgs]
+        return np.stack(imgs, axis=0)
+
     def log_step(
         self,
         step: int,
@@ -189,12 +245,28 @@ class RunStore:
         compute_directional: bool = True,
         knn_k: int = 10,
         group_col: str | None = None,
+        tokens: Mapping[str, np.ndarray] | None = None,
+        attention: Mapping[str, np.ndarray] | None = None,
+        attention_stats: Mapping[str, Mapping[str, Any]] | None = None,
+        token_layout: Mapping[str, Any] | None = None,
+        token_pca_dims: int = 16,
     ) -> dict[str, Any]:
         """Persist activations and precomputed hidden-signal diagnostics for a single step.
 
         ``group_col`` names the episode column in the sample metadata (auto-detected: episode,
         episode_id, traj_id, ...). When present, the cross-validated Z<->L regressions keep whole
         episodes inside one fold, so near-duplicate frames do not inflate R^2.
+
+        Token-level diagnostics (optional, any architecture / dataset):
+
+        - ``tokens``: {layer: [N, T, D]} raw tokens of that layer; stored as a PCA reduction to
+          ``token_pca_dims`` components per token (float16) for spatial probes.
+        - ``attention``: {layer: [N, heads, T, T]} full attention maps (per-head shape
+          statistics are computed here and only the first-query rows are stored) or
+          {layer: [N, heads, T]} first-query (CLS) rows only.
+        - ``attention_stats``: precomputed per-head statistics (e.g. aggregated over batches).
+        - ``token_layout``: {"num_prefix": int, "grid": [gh, gw]} for all layers, or
+          {layer: {...}} per layer. Inferred from the token count when omitted.
         """
         step_id = int(step)
         order = list(layer_order) if layer_order is not None else list(activations.keys())
@@ -382,6 +454,17 @@ class RunStore:
                 np.savez(tmp_tm, **t_payload)
                 os.replace(tmp_tm, step_dir / "token_maps.npz")
 
+        token_layers_info, attention_layers_info, token_keys = self._save_token_level(
+            step_dir,
+            order,
+            n_samples,
+            tokens=tokens,
+            attention=attention,
+            attention_stats=attention_stats,
+            token_layout=token_layout,
+            token_pca_dims=token_pca_dims,
+        )
+
         summary = {
             "step": step_id,
             "timestamp": time.time(),
@@ -403,6 +486,9 @@ class RunStore:
             "gradients": clean_grads,
             "grad_meta": clean_grad_meta,
             "token_map_layers": has_token_maps,
+            "token_layers": token_layers_info,
+            "attention_layers": attention_layers_info,
+            "token_keys": token_keys,
             "anomalies": anomalies,
         }
         _atomic_write_json(step_dir / "summary.json", summary)
@@ -413,6 +499,123 @@ class RunStore:
         meta["updated_at"] = time.time()
         _atomic_write_json(self.run_path, meta)
         return summary
+
+    @staticmethod
+    def _layout_for(token_layout: Mapping[str, Any] | None, layer: str, num_tokens: int) -> dict[str, Any]:
+        from latentlab.spatial import infer_token_layout
+
+        spec: Mapping[str, Any] | None = None
+        if token_layout:
+            if layer in token_layout and isinstance(token_layout[layer], Mapping):
+                spec = token_layout[layer]
+            elif "grid" in token_layout or "num_prefix" in token_layout:
+                spec = token_layout
+        spec = spec or {}
+        return infer_token_layout(num_tokens, grid=spec.get("grid"), num_prefix=spec.get("num_prefix"))
+
+    def _save_token_level(
+        self,
+        step_dir: Path,
+        order: Sequence[str],
+        n_samples: int,
+        *,
+        tokens: Mapping[str, np.ndarray] | None,
+        attention: Mapping[str, np.ndarray] | None,
+        attention_stats: Mapping[str, Mapping[str, Any]] | None,
+        token_layout: Mapping[str, Any] | None,
+        token_pca_dims: int,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
+        from latentlab.spatial import attention_head_stats, query0_attention, reduce_tokens_pca
+
+        # Token/attention layers need not have a pooled activation (e.g. intermediate ViT blocks whose
+        # pooled vector is not logged): give them their own keys after the activation layers.
+        key_of = {name: f"layer_{i}" for i, name in enumerate(order)}
+        for name in [*(tokens or {}), *(attention or {}), *(attention_stats or {})]:
+            if name not in key_of:
+                key_of[name] = f"layer_{len(key_of)}"
+        tok_info: dict[str, Any] = {}
+        att_info: dict[str, Any] = {}
+        if tokens:
+            payload: dict[str, np.ndarray] = {}
+            for layer, arr in tokens.items():
+                if arr is None:
+                    continue
+                t_arr = np.asarray(arr, dtype=np.float32)
+                if t_arr.ndim == 4:  # CNN feature map [N, C, H, W] -> tokens [N, H*W, C]
+                    nb, c, hh, ww = t_arr.shape
+                    t_arr = np.transpose(t_arr, (0, 2, 3, 1)).reshape(nb, hh * ww, c)
+                    layout = self._layout_for({"grid": [hh, ww], "num_prefix": 0}, layer, hh * ww)
+                else:
+                    layout = None
+                if t_arr.ndim != 3 or t_arr.shape[0] != n_samples:
+                    raise ValueError(f"tokens[{layer!r}] must be [N, T, D] with N={n_samples}, got {t_arr.shape}")
+                if layout is None:
+                    layout = self._layout_for(token_layout, layer, t_arr.shape[1])
+                red = reduce_tokens_pca(t_arr, n_components=token_pca_dims)
+                payload[key_of[layer]] = red["coeffs"]
+                tok_info[layer] = {
+                    "num_tokens": int(t_arr.shape[1]),
+                    "dim": int(t_arr.shape[2]),
+                    "pca_dims": int(red["k"]),
+                    "pca_explained_variance": red["explained_variance"],
+                    "layout": layout,
+                }
+            if payload:
+                tmp = step_dir / f"tokens.{os.getpid()}.tmp.npz"
+                np.savez(tmp, **payload)
+                os.replace(tmp, step_dir / "tokens.npz")
+        if attention or attention_stats:
+            payload = {}
+            for layer in [*(attention or {}), *(attention_stats or {})]:
+                if layer in att_info:
+                    continue
+                info: dict[str, Any] = {}
+                arr = (attention or {}).get(layer)
+                if arr is not None:
+                    a = np.asarray(arr, dtype=np.float32)
+                    if a.shape[0] != n_samples or a.ndim not in (3, 4):
+                        raise ValueError(
+                            f"attention[{layer!r}] must be [N, H, T, T] or [N, H, T] with N={n_samples}, got {a.shape}"
+                        )
+                    layout = self._layout_for(token_layout, layer, a.shape[-1])
+                    info["layout"] = layout
+                    info["num_heads"] = int(a.shape[1])
+                    if a.ndim == 4:
+                        info["head_stats"] = attention_head_stats(a, layout)
+                    payload[key_of[layer]] = query0_attention(a).astype(np.float16)
+                if attention_stats and layer in attention_stats:
+                    info["head_stats"] = dict(attention_stats[layer])
+                    if "layout" not in info and attention_stats[layer].get("layout"):
+                        info["layout"] = attention_stats[layer]["layout"]
+                att_info[layer] = info
+            if payload:
+                tmp = step_dir / f"attention.{os.getpid()}.tmp.npz"
+                np.savez(tmp, **payload)
+                os.replace(tmp, step_dir / "attention.npz")
+        used = set(tok_info) | set(att_info)
+        return tok_info, att_info, {k: v for k, v in key_of.items() if k in used}
+
+    def load_tokens(self, step: int, layer: str) -> np.ndarray | None:
+        """PCA token coefficients [N, T, k] (float32) for a layer, or None."""
+        summary = self.read_step_summary(step)
+        if layer not in (summary.get("token_layers") or {}):
+            return None
+        path = self._step_dir(step) / "tokens.npz"
+        key = (summary.get("token_keys") or summary["layer_keys"]).get(layer)
+        if not path.exists() or not key:
+            return None
+        with np.load(path, allow_pickle=False) as archive:
+            return archive[key].astype(np.float32) if key in archive.files else None
+
+    def load_attention_query0(self, step: int, layer: str) -> np.ndarray | None:
+        """First-query (CLS) attention rows [N, heads, T] for a layer, or None."""
+        summary = self.read_step_summary(step)
+        path = self._step_dir(step) / "attention.npz"
+        key = (summary.get("token_keys") or summary["layer_keys"]).get(layer)
+        if not path.exists() or not key:
+            return None
+        with np.load(path, allow_pickle=False) as archive:
+            return archive[key].astype(np.float32) if key in archive.files else None
 
     def list_steps(self) -> list[int]:
         if not self.run_path.exists():

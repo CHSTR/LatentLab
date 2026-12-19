@@ -133,6 +133,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Skip the cross-run Procrustes alignment section.",
     )
+    p_report.add_argument(
+        "--no-spatial",
+        dest="spatial",
+        action="store_false",
+        help="Skip the pixel positive control, spatial token probes and attention-per-block section.",
+    )
+    p_report.add_argument(
+        "--grid-cells",
+        dest="grid_cells",
+        type=int,
+        default=4,
+        help="Spatial probe grid: patch tokens averaged into N x N cells (default 4).",
+    )
     p_report.add_argument("--format", choices=("md", "json"), default="md")
     p_report.add_argument("--output", type=Path, default=None, help="Write report to file (stdout if omitted).")
     return parser
@@ -325,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
             group_col=args.group_col,
             state_col=args.state_col,
             align_ref=args.align_ref,
+            spatial=args.spatial,
+            grid_cells=args.grid_cells,
         )
         text = json.dumps(report, indent=2) if args.format == "json" else report["markdown"]
         if args.output is not None:
