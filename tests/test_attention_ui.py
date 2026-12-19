@@ -76,3 +76,25 @@ def test_attention_js_syntax_and_static_serving(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_attention_tab_wiring_and_app_syntax():
+    js = (WEB / "app.js").read_text(encoding="utf-8")
+    assert 'from "./attention.js"' in js
+    assert "drawAttentionOverlay" in js and "drawHeadGrid" in js
+    assert "attention: {" in js or "attention:" in js
+    assert 'byId("tab-attention")' in js
+    assert 'setMode("attention")' in js
+    assert '"/api/attention"' in js
+    assert "attention.seq" in js
+    assert 'byId("view-attention").hidden' in js
+    node = shutil.which("node")
+    assert node is not None
+    proc = subprocess.run(
+        [node, "--input-type=module", "--check"],
+        input=js,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

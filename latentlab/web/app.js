@@ -8,6 +8,7 @@ import {
 } from "./charts.js";
 import { classifyGradientNode, renderFlowGraph, renderVectorDial } from "./flow.js";
 import { createViewer } from "./viewer.js";
+import { drawAttentionOverlay, drawHeadGrid } from "./attention.js";
 
 const CAT_PALETTE = [
   "#60a5fa",
@@ -102,6 +103,17 @@ const state = {
     summaryB: null,
     playTimer: null,
     seqB: 0,
+  },
+  attention: {
+    layer: null,
+    layerOptions: [],
+    row: 0,
+    head: null,
+    data: null,
+    seq: 0,
+    image: null,
+    imageKey: null,
+    headHits: [],
   },
 };
 
@@ -2232,6 +2244,276 @@ function renderFlowView() {
   renderFlowInspector();
 }
 
+/* ==================== ATTENTION WORKSPACE ==================== */
+
+const ATTENTION_HEAD_COLORS = ["#f97316", "#38bdf8", "#a78bfa", "#34d399", "#f43f5e"];
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+}
+
+function attentionAvailableLayers() {
+  return Object.keys(state.summary?.attention_layers || {});
+}
+
+function attentionHeadLabel(head) {
+  return head === null || head === undefined ? "Todas" : `h${head}`;
+}
+
+function renderAttentionHeadTabs(heads) {
+  const box = byId("attention-head-tabs");
+  if (!box) return;
+  if (state.attention.head !== null && state.attention.head >= heads) {
+    state.attention.head = null;
+  }
+  box.innerHTML = "";
+  const add = (val, label) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "attention-head-btn";
+    btn.dataset.head = val === null ? "" : String(val);
+    btn.textContent = label;
+    btn.classList.toggle("active", state.attention.head === val);
+    btn.addEventListener("click", () => {
+      state.attention.head = val;
+      renderAttentionHeadTabs(heads);
+      drawAttentionPayload();
+    });
+    box.appendChild(btn);
+  };
+  add(null, "Todas");
+  for (let h = 0; h < heads; h += 1) add(h, `h${h}`);
+}
+
+function renderAttentionTables(data, layer) {
+  const hs = data.head_stats || {};
+  const heads = Math.max(1, Number(data.heads) || 0);
+  const arrVal = (arr, h) => (Array.isArray(arr) && arr[h] != null ? fmt(arr[h], 3) : "—");
+  const entropy = hs.entropy_norm || [];
+  const q0 = hs.query0_entropy_norm || [];
+  const prefix = hs.prefix_mass || [];
+  const dist = hs.distance_norm || [];
+  let html = `<div class="attention-section-label">Bloque ${escapeHtml(layer)} · medias del canary</div>`;
+  if (!Object.keys(hs).length) {
+    html += `<div class="attention-empty-inline">Sin estadísticas agregadas guardadas para este bloque.</div>`;
+  } else {
+    html += `<table class="attention-table"><thead><tr><th>Cabeza</th><th>Entropía</th><th>Entropía CLS</th><th>Prefijo</th><th>Distancia</th></tr></thead><tbody>`;
+    for (let h = 0; h < heads; h += 1) {
+      html += `<tr><td>h${h}</td><td>${arrVal(entropy, h)}</td><td>${arrVal(q0, h)}</td><td>${arrVal(prefix, h)}</td><td>${arrVal(dist, h)}</td></tr>`;
+    }
+    html += `</tbody></table>`;
+    html += `<div class="meta-row"><span class="muted">Redundancia entre cabezas</span><span class="mono">${fmt(hs.redundancy, 3)}</span></div>`;
+  }
+  byId("attention-head-table").innerHTML = html;
+
+  const objs = data.mask_enrichment?.objects || {};
+  let maskHtml = `<div class="attention-section-label">Atención del CLS sobre objetos</div>`;
+  if (!Object.keys(objs).length) {
+    maskHtml += `<div class="attention-empty-inline">Sin máscaras de objeto en este run (no se calcula enriquecimiento).</div>`;
+  } else {
+    maskHtml += `<table class="attention-table"><thead><tr><th>Objeto</th><th>Mejor cabeza</th><th>Enriquecimiento [95% CI]</th><th>Media</th></tr></thead><tbody>`;
+    for (const [name, info] of Object.entries(objs)) {
+      if (info?.best_head == null) continue;
+      const b = info.best_head;
+      const lo = info.enrichment_ci_low?.[b];
+      const hi = info.enrichment_ci_high?.[b];
+      maskHtml += `<tr><td>${escapeHtml(name)}</td><td>h${b}</td><td>${fmt(info.best_enrichment, 2)} [${fmt(lo, 2)}, ${fmt(hi, 2)}]</td><td>${fmt(info.mean_enrichment, 2)}</td></tr>`;
+    }
+    maskHtml += `</tbody></table>`;
+  }
+  byId("attention-masks-table").innerHTML = maskHtml;
+}
+
+function drawAttentionBlockChart() {
+  const canvas = byId("chart-attention-blocks");
+  if (!canvas) return;
+  const att = state.summary?.attention_layers || {};
+  const layers = attentionAvailableLayers();
+  const labels = layers.map((l) => l.split(".").slice(-2).join("."));
+  let maxHeads = 0;
+  for (const l of layers) {
+    maxHeads = Math.max(maxHeads, Number(att[l]?.head_stats?.num_heads || 0));
+  }
+  const series = [];
+  for (let h = 0; h < maxHeads; h += 1) {
+    const values = layers.map((l) => {
+      const hs = att[l]?.head_stats || {};
+      const valuesH = hs.query0_entropy_norm || hs.entropy_norm || [];
+      return valuesH[h] ?? null;
+    });
+    if (values.some((v) => v != null)) {
+      series.push({
+        label: `h${h} · entropía CLS`,
+        color: ATTENTION_HEAD_COLORS[h % ATTENTION_HEAD_COLORS.length],
+        values,
+      });
+    }
+  }
+  if (!labels.length || !series.length) {
+    drawMultiLineChart(canvas, { labels: [], series: [] });
+    return;
+  }
+  const h = drawMultiLineChart(canvas, {
+    labels,
+    series,
+    activeIndex: layers.indexOf(state.attention.layer),
+    yMin: 0,
+    yMax: 1,
+  });
+  bindCanvasInteraction(canvas, h.hitTest, (hit) => {
+    if (!hit) return;
+    const layer = layers[hit.index];
+    if (layer && layer !== state.attention.layer) {
+      state.attention.layer = layer;
+      byId("attention-layer").value = layer;
+      state.attention.data = null;
+      renderAttentionView();
+    }
+  });
+}
+
+function redrawAttentionOverlay() {
+  const data = state.attention.data;
+  if (!data) return;
+  drawAttentionOverlay(byId("chart-attention-overlay"), {
+    image: state.attention.image,
+    maps: data.maps || [],
+    grid: data.layout?.grid || [16, 16],
+    head: state.attention.head,
+    alpha: Number(byId("attention-alpha")?.value || 0.6),
+  });
+}
+
+function loadAttentionImage(row) {
+  if (!state.run?.has_images) return Promise.resolve(null);
+  const key = `${state.activeRunId}:${row}`;
+  if (state.attention.image && state.attention.imageKey === key) {
+    return Promise.resolve(state.attention.image);
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      state.attention.image = img;
+      state.attention.imageKey = key;
+      resolve(img);
+    };
+    img.onerror = () => resolve(null);
+    img.src = runQuery(`/api/thumb/${row}`);
+  });
+}
+
+async function drawAttentionPayload() {
+  const data = state.attention.data;
+  if (!data) return;
+  const seq = state.attention.seq;
+  const heads = Math.max(1, Number(data.heads) || 0);
+  renderAttentionHeadTabs(heads);
+  renderAttentionTables(data, data.layer);
+  drawAttentionBlockChart();
+  const grid = data.layout?.grid || [16, 16];
+  const img = await loadAttentionImage(data.row);
+  if (seq !== state.attention.seq || state.attention.data !== data) return;
+  redrawAttentionOverlay();
+  state.attention.headHits = drawHeadGrid(byId("chart-attention-heads"), {
+    maps: data.maps || [],
+    grid,
+    selected: state.attention.head,
+  });
+  byId("attention-overlay-sub").textContent =
+    `Mapa ${grid[0]}×${grid[1]} de atención a patches (${attentionHeadLabel(state.attention.head)})`;
+  const pref = (data.prefix_mass || []).map((v, h) => `h${h} ${fmt(v, 2)}`).join(" · ") || "—";
+  byId("attention-overlay-foot").textContent =
+    `Muestra ${data.row} · ${attentionHeadLabel(state.attention.head)} · prefijo (${data.layout?.num_prefix ?? 0}) + ${grid[0]}×${grid[1]} patches · masa en prefijo CLS: ${pref}`;
+}
+
+async function renderAttentionView({ forceFetch = false } = {}) {
+  if (state.mode !== "attention") return;
+  const layers = attentionAvailableLayers();
+  const empty = byId("attention-empty");
+  const content = byId("attention-content");
+  if (!empty || !content) return;
+  if (!layers.length) {
+    content.hidden = true;
+    empty.hidden = false;
+    byId("attention-empty-text").textContent =
+      "Este step no tiene mapas de atención guardados. Usa LatentProbe(capture_attention=True) y cambia a un step con captura.";
+    byId("attention-meta").textContent = "";
+    byId("attention-head-table").innerHTML = "";
+    byId("attention-masks-table").innerHTML = "";
+    drawMultiLineChart(byId("chart-attention-blocks"), { labels: [], series: [] });
+    return;
+  }
+  const layerSel = byId("attention-layer");
+  if ((state.attention.layerOptions || []).join("|") !== layers.join("|")) {
+    layerSel.innerHTML = "";
+    layers.forEach((layer) => {
+      const opt = document.createElement("option");
+      opt.value = layer;
+      opt.textContent = layer;
+      layerSel.appendChild(opt);
+    });
+    state.attention.layerOptions = layers.slice();
+  }
+  if (!state.attention.layer || !layers.includes(state.attention.layer)) {
+    state.attention.layer = layers[layers.length - 1];
+  }
+  layerSel.value = state.attention.layer;
+  const n = Number(state.summary?.num_samples || state.run?.num_samples || 0);
+  if (n <= 0) {
+    content.hidden = true;
+    empty.hidden = false;
+    byId("attention-empty-text").textContent = "El RunStore no reporta muestras para este step.";
+    return;
+  }
+  state.attention.row = Math.max(0, Math.min(n - 1, Number(state.attention.row) || 0));
+  state.selectedRow = state.attention.row;
+  const rowInput = byId("attention-row");
+  rowInput.max = String(n - 1);
+  rowInput.value = String(state.attention.row);
+  byId("attention-row-total").textContent = `/ ${n - 1}`;
+  byId("btn-attn-prev").disabled = state.attention.row <= 0;
+  byId("btn-attn-next").disabled = state.attention.row >= n - 1;
+  byId("attention-meta").textContent =
+    `Run ${state.run?.label || state.run?.name || "—"} · step ${state.step} · bloque ${state.attention.layer} · ${layers.length} bloques con atención`;
+  empty.hidden = true;
+  content.hidden = false;
+
+  const cur = state.attention.data;
+  const needFetch =
+    forceFetch || !cur || cur.run_id !== state.activeRunId || cur.step !== state.step ||
+    cur.layer !== state.attention.layer || cur.row !== state.attention.row;
+  if (!needFetch) {
+    await drawAttentionPayload();
+    return;
+  }
+  const seq = ++state.attention.seq;
+  const loader = byId("attention-loader");
+  if (loader) loader.hidden = false;
+  try {
+    const data = await api("/api/attention", {
+      method: "POST",
+      body: {
+        run_id: state.activeRunId,
+        step: state.step,
+        layer: state.attention.layer,
+        row: state.attention.row,
+      },
+    });
+    if (seq !== state.attention.seq || state.mode !== "attention") return;
+    state.attention.data = data;
+    await drawAttentionPayload();
+  } catch (err) {
+    if (seq !== state.attention.seq || state.mode !== "attention") return;
+    content.hidden = true;
+    empty.hidden = false;
+    byId("attention-empty-text").textContent = `No se pudo cargar la atención: ${err.message}`;
+  } finally {
+    if (seq === state.attention.seq && loader) loader.hidden = true;
+  }
+}
+
 /* ==================== NAVIGATION & LOADING ==================== */
 
 function setMode(mode) {
@@ -2241,10 +2523,14 @@ function setMode(mode) {
     byId("btn-play-flow").textContent = "▶";
   }
   if (mode !== "explore") stopTrajectoryPlayback();
+  if (mode === "attention" && state.selectedRow !== null) {
+    state.attention.row = state.selectedRow;
+  }
   state.mode = mode;
   byId("view-hidden").hidden = mode !== "hidden";
   byId("view-flow").hidden = mode !== "flow";
   byId("view-explore").hidden = mode !== "explore";
+  byId("view-attention").hidden = mode !== "attention";
   byId("view-training").hidden = mode !== "training";
   byId("view-compare").hidden = mode !== "compare";
 
@@ -2252,6 +2538,7 @@ function setMode(mode) {
     ["tab-hidden", "hidden"],
     ["tab-flow", "flow"],
     ["tab-explore", "explore"],
+    ["tab-attention", "attention"],
     ["tab-training", "training"],
     ["tab-compare", "compare"],
   ]) {
@@ -2287,6 +2574,8 @@ function setMode(mode) {
         renderScatterForActiveLayer();
       }
     });
+  } else if (mode === "attention") {
+    requestAnimationFrame(() => renderAttentionView());
   } else if (mode === "training") {
     requestAnimationFrame(() => renderTrainingView());
   } else if (mode === "compare") {
@@ -2318,6 +2607,7 @@ async function loadStep(step) {
   byId("step-select").value = String(state.step);
   state.summary = await api(runQuery(`/api/step/${state.step}`));
   state.projData = null;
+  state.attention.data = null;
 
   const layers = state.summary.layers || [];
   const ref = state.summary.ref_layer;
@@ -2380,6 +2670,7 @@ async function loadStep(step) {
   if (state.probeTarget && state.lens === "robust") runRobustness(state.probeTarget);
   if (state.factorA && state.lens === "factors") runFactors(state.factorA, state.factorB);
   if (state.mode === "explore") fetchProjections();
+  if (state.mode === "attention") requestAnimationFrame(() => renderAttentionView());
   if (state.mode === "training") requestAnimationFrame(() => renderTrainingView());
   if (state.mode === "flow") {
     if (state.flow.split) loadFlowRunB();
@@ -2594,6 +2885,12 @@ byId("active-run-select").addEventListener("change", (e) => {
   state.probeResult = null;
   state.robustResult = null;
   state.factorResult = null;
+  state.attention.data = null;
+  state.attention.layer = null;
+  state.attention.layerOptions = [];
+  state.attention.image = null;
+  state.attention.imageKey = null;
+  state.attention.seq = 0;
   if (state.flow.runBId === state.activeRunId) {
     const other = (state.run?.runs || []).find((r) => r.id !== state.activeRunId);
     if (other) state.flow.runBId = other.id;
@@ -2606,8 +2903,43 @@ byId("active-run-select").addEventListener("change", (e) => {
 byId("tab-hidden").addEventListener("click", () => setMode("hidden"));
 byId("tab-flow").addEventListener("click", () => setMode("flow"));
 byId("tab-explore").addEventListener("click", () => setMode("explore"));
+byId("tab-attention").addEventListener("click", () => setMode("attention"));
 byId("tab-training").addEventListener("click", () => setMode("training"));
 byId("tab-compare").addEventListener("click", () => setMode("compare"));
+
+// Attention workspace controls
+function setAttentionRow(row) {
+  const n = Number(state.summary?.num_samples || state.run?.num_samples || 0);
+  if (n <= 0) return;
+  state.attention.row = Math.max(0, Math.min(n - 1, Math.round(Number(row) || 0)));
+  state.selectedRow = state.attention.row;
+  state.attention.data = null;
+  renderAttentionView();
+}
+byId("attention-layer").addEventListener("change", (e) => {
+  state.attention.layer = e.target.value;
+  state.attention.data = null;
+  renderAttentionView();
+});
+byId("attention-row").addEventListener("change", (e) => setAttentionRow(e.target.value));
+byId("attention-row").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") setAttentionRow(e.target.value);
+});
+byId("btn-attn-prev").addEventListener("click", () => setAttentionRow(state.attention.row - 1));
+byId("btn-attn-next").addEventListener("click", () => setAttentionRow(state.attention.row + 1));
+byId("attention-alpha").addEventListener("input", () => redrawAttentionOverlay());
+byId("chart-attention-heads").addEventListener("click", (e) => {
+  const canvas = e.currentTarget;
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  const hit = (state.attention.headHits || []).find(
+    (h) => x >= h.x0 && x <= h.x1 && y >= h.y0 && y <= h.y1
+  );
+  if (!hit) return;
+  state.attention.head = hit.head;
+  drawAttentionPayload();
+});
 
 // Flow workspace controls
 document.querySelectorAll(".flow-lens-btn").forEach((btn) => {
@@ -2868,6 +3200,7 @@ window.addEventListener("resize", () => {
   if (state.mode === "flow") renderFlowView();
   if (state.mode === "training") renderTrainingView();
   if (state.mode === "compare") renderCompareCharts();
+  if (state.mode === "attention" && state.attention.data) drawAttentionPayload();
   if (state.mode === "explore" && viewer) viewer.resize();
 });
 

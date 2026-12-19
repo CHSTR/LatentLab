@@ -59,11 +59,11 @@ function drawLabel(ctx, text, x, y, color = "#94a3b8", size = 11) {
 
 export function drawAttentionOverlay(
   canvas,
-  { image = null, maps = [], grid = [14, 14], head = null, alpha = 0.6 } = {}
+  { image = null, maps = [], grid = [16, 16], head = null, alpha = 0.6 } = {}
 ) {
   const { ctx, w, h } = setupCanvas(canvas);
-  const gh = Math.max(1, Number(grid?.[0]) || 14);
-  const gw = Math.max(1, Number(grid?.[1]) || 14);
+  const gh = Math.max(1, Number(grid?.[0]) || 16);
+  const gw = Math.max(1, Number(grid?.[1]) || 16);
   const map = selectedMap(maps, head);
   const pad = 16;
   const side = Math.max(40, Math.min(w, h) - 2 * pad);
@@ -126,12 +126,12 @@ export function drawAttentionOverlay(
 
 export function drawHeadGrid(
   canvas,
-  { maps = [], grid = [14, 14], selected = null } = {}
+  { maps = [], grid = [16, 16], selected = null } = {}
 ) {
   const { ctx, w, h } = setupCanvas(canvas);
   const heads = Math.max(1, Array.isArray(maps) ? maps.length : 0);
-  const gh = Math.max(1, Number(grid?.[0]) || 14);
-  const gw = Math.max(1, Number(grid?.[1]) || 14);
+  const gh = Math.max(1, Number(grid?.[0]) || 16);
+  const gw = Math.max(1, Number(grid?.[1]) || 16);
   const gap = 12;
   const slotW = (w - gap * (heads + 1)) / heads;
   const side = Math.max(24, Math.min(slotW, h - 34));
