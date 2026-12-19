@@ -113,6 +113,7 @@ const state = {
     seq: 0,
     image: null,
     imageKey: null,
+    thumbCache: {},
     headHits: [],
   },
 };
@@ -2387,21 +2388,24 @@ function redrawAttentionOverlay() {
 }
 
 function loadAttentionImage(row) {
-  if (!state.run?.has_images) return Promise.resolve(null);
+  if (!state.run?.has_images) return Promise.resolve({ image: null, key: null });
   const key = `${state.activeRunId}:${row}`;
-  if (state.attention.image && state.attention.imageKey === key) {
-    return Promise.resolve(state.attention.image);
-  }
-  return new Promise((resolve) => {
+  const cache = state.attention.thumbCache || (state.attention.thumbCache = {});
+  const entry = cache[key];
+  if (entry?.promise) return entry.promise;
+  if (entry) return Promise.resolve(entry);
+  const promise = new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
-      state.attention.image = img;
-      state.attention.imageKey = key;
-      resolve(img);
+      const result = { image: img, key };
+      cache[key] = result;
+      resolve(result);
     };
-    img.onerror = () => resolve(null);
+    img.onerror = () => resolve({ image: null, key });
     img.src = runQuery(`/api/thumb/${row}`);
   });
+  cache[key] = { promise };
+  return promise;
 }
 
 async function drawAttentionPayload() {
@@ -2413,8 +2417,12 @@ async function drawAttentionPayload() {
   renderAttentionTables(data, data.layer);
   drawAttentionBlockChart();
   const grid = data.layout?.grid || [16, 16];
-  const img = await loadAttentionImage(data.row);
+  const expectedKey = `${state.activeRunId}:${data.row}`;
+  const loaded = await loadAttentionImage(data.row);
   if (seq !== state.attention.seq || state.attention.data !== data) return;
+  if (loaded.key !== expectedKey) return;
+  state.attention.image = loaded.image;
+  state.attention.imageKey = loaded.key;
   redrawAttentionOverlay();
   state.attention.headHits = drawHeadGrid(byId("chart-attention-heads"), {
     maps: data.maps || [],
@@ -2435,6 +2443,7 @@ async function renderAttentionView({ forceFetch = false } = {}) {
   const content = byId("attention-content");
   if (!empty || !content) return;
   if (!layers.length) {
+    state.attention.seq += 1;
     content.hidden = true;
     empty.hidden = false;
     byId("attention-empty-text").textContent =
@@ -2462,6 +2471,7 @@ async function renderAttentionView({ forceFetch = false } = {}) {
   layerSel.value = state.attention.layer;
   const n = Number(state.summary?.num_samples || state.run?.num_samples || 0);
   if (n <= 0) {
+    state.attention.seq += 1;
     content.hidden = true;
     empty.hidden = false;
     byId("attention-empty-text").textContent = "El RunStore no reporta muestras para este step.";
@@ -2488,6 +2498,8 @@ async function renderAttentionView({ forceFetch = false } = {}) {
     await drawAttentionPayload();
     return;
   }
+  state.attention.image = null;
+  state.attention.imageKey = null;
   const seq = ++state.attention.seq;
   const loader = byId("attention-loader");
   if (loader) loader.hidden = false;
@@ -2608,6 +2620,7 @@ async function loadStep(step) {
   state.summary = await api(runQuery(`/api/step/${state.step}`));
   state.projData = null;
   state.attention.data = null;
+  state.attention.seq += 1;
 
   const layers = state.summary.layers || [];
   const ref = state.summary.ref_layer;
@@ -2863,7 +2876,7 @@ async function refreshRun({ jumpToLatest = false, forceReloadStep = false } = {}
       await loadStep(state.step);
     } else if (state.mode === "training") {
       renderTrainingView();
-    }
+    } else if (state.mode === "attention") renderAttentionView({ forceFetch: true });
     if (hasCompare && state.mode === "compare") {
       fetchCompareRuns();
     }
@@ -2890,7 +2903,7 @@ byId("active-run-select").addEventListener("change", (e) => {
   state.attention.layerOptions = [];
   state.attention.image = null;
   state.attention.imageKey = null;
-  state.attention.seq = 0;
+  state.attention.seq += 1;
   if (state.flow.runBId === state.activeRunId) {
     const other = (state.run?.runs || []).find((r) => r.id !== state.activeRunId);
     if (other) state.flow.runBId = other.id;

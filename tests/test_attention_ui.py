@@ -78,6 +78,25 @@ def test_attention_js_syntax_and_static_serving(tmp_path):
         server.server_close()
 
 
+def test_attention_refresh_reloads_same_step_and_seq_is_monotonic():
+    js = (WEB / "app.js").read_text(encoding="utf-8")
+    assert 'else if (state.mode === "attention") renderAttentionView({ forceFetch: true })' in js
+    assert "state.attention.seq = 0" not in js
+    assert "state.attention.seq += 1" in js
+    # Empty/no-sample early returns must invalidate any in-flight response too.
+    render_body = js[js.index("async function renderAttentionView") : js.index("/* ==================== NAVIGATION & LOADING")]
+    assert render_body.count("state.attention.seq += 1") >= 2
+
+
+def test_attention_image_loader_does_not_commit_stale_image():
+    js = (WEB / "app.js").read_text(encoding="utf-8")
+    start = js.index("function loadAttentionImage")
+    end = js.index("async function drawAttentionPayload")
+    body = js[start:end]
+    assert "state.attention.image" not in body
+    assert "state.attention.imageKey" not in body
+
+
 def test_attention_tab_wiring_and_app_syntax():
     js = (WEB / "app.js").read_text(encoding="utf-8")
     assert 'from "./attention.js"' in js
