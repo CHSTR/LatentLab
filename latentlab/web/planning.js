@@ -951,12 +951,34 @@ export function createPlanningController() {
     loadSeq: 0,
   };
 
+  const staticBase = (typeof window !== "undefined" && window.PLANNING_STATIC_BASE)
+    ? String(window.PLANNING_STATIC_BASE).replace(/\/+$/, "")
+    : "";
+  const isStatic = Boolean(staticBase);
+
+  const catalogUrl = () => (isStatic ? `${staticBase}/index.json` : "/api/planning/catalog");
+  const pcaUrl = (task) => (
+    isStatic
+      ? `${staticBase}/${encodeURIComponent(task)}/pca.json`
+      : `/api/planning/pca?task=${encodeURIComponent(task)}`
+  );
+  const episodeUrl = (task, bench, epIdx, planner) => (
+    isStatic
+      ? `${staticBase}/${encodeURIComponent(task)}/episodes/${encodeURIComponent(bench)}_ep${epIdx}_${encodeURIComponent(planner)}.json`
+      : `/api/planning/episode?task=${encodeURIComponent(task)}&bench=${encodeURIComponent(bench)}&ep=${epIdx}&planner=${encodeURIComponent(planner)}`
+  );
+  const frameUrl = (task, filename) => (
+    isStatic
+      ? `${staticBase}/${encodeURIComponent(task)}/frames/${encodeURIComponent(filename)}`
+      : `/api/planning/frame/${encodeURIComponent(task)}/${encodeURIComponent(filename)}`
+  );
+
   function getImg(task, filename) {
     if (!filename) return null;
     const key = `${task}/${filename}`;
     if (st.imgCache.has(key)) return st.imgCache.get(key);
     const img = new Image();
-    img.src = `/api/planning/frame/${encodeURIComponent(task)}/${encodeURIComponent(filename)}`;
+    img.src = frameUrl(task, filename);
     img.onload = () => renderFrame();
     st.imgCache.set(key, img);
     return img;
@@ -1113,11 +1135,11 @@ export function createPlanningController() {
     $("plan-status").textContent = "Cargando episodio…";
     try {
       const fetches = [
-        fetch(`/api/planning/pca?task=${encodeURIComponent(st.task)}`).then((r) => r.json()),
-        fetch(`/api/planning/episode?task=${encodeURIComponent(st.task)}&bench=${encodeURIComponent(st.bench)}&ep=${st.epIdx}&planner=${encodeURIComponent(st.plannerA)}`).then((r) => r.json()),
+        fetch(pcaUrl(st.task)).then((r) => { if (!r.ok) throw new Error(`PCA ${r.status}`); return r.json(); }),
+        fetch(episodeUrl(st.task, st.bench, st.epIdx, st.plannerA)).then((r) => { if (!r.ok) throw new Error(`Episodio A ${r.status}`); return r.json(); }),
       ];
       if (st.compare) {
-        fetches.push(fetch(`/api/planning/episode?task=${encodeURIComponent(st.task)}&bench=${encodeURIComponent(st.bench)}&ep=${st.epIdx}&planner=${encodeURIComponent(st.plannerB)}`).then((r) => r.json()));
+        fetches.push(fetch(episodeUrl(st.task, st.bench, st.epIdx, st.plannerB)).then((r) => { if (!r.ok) throw new Error(`Episodio B ${r.status}`); return r.json(); }));
       }
       const res = await Promise.all(fetches);
       if (seq !== st.loadSeq) return;
@@ -1409,7 +1431,7 @@ export function createPlanningController() {
       if (activeCand.img) {
         thumb.hidden = false;
         noImg.hidden = true;
-        thumb.src = `/api/planning/frame/${encodeURIComponent(st.task)}/${encodeURIComponent(activeCand.img)}`;
+        thumb.src = frameUrl(st.task, activeCand.img);
       } else {
         thumb.hidden = true;
         noImg.hidden = false;
@@ -1453,12 +1475,12 @@ export function createPlanningController() {
 
       const miniR = $("plan-mini-real");
       const miniI = $("plan-mini-imag");
-      miniR.src = `/api/planning/frame/${encodeURIComponent(st.task)}/${encodeURIComponent(fA.img_real)}`;
+      miniR.src = frameUrl(st.task, fA.img_real);
       if (st.previewCandGhost && activeCand && activeCandWho === "A" && activeCand.img) {
-        miniI.src = `/api/planning/frame/${encodeURIComponent(st.task)}/${encodeURIComponent(activeCand.img)}`;
+        miniI.src = frameUrl(st.task, activeCand.img);
         $("plan-mini-imag-lbl").textContent = `Rama #${activeCand.idx} (NN cos=${fmtNum(activeCand.imag_cos, 2)})`;
       } else {
-        miniI.src = `/api/planning/frame/${encodeURIComponent(st.task)}/${encodeURIComponent(fA.img_imag)}`;
+        miniI.src = frameUrl(st.task, fA.img_imag);
         $("plan-mini-imag-lbl").textContent = `Imaginado (NN cos=${fmtNum(fA.imag_cos, 2)})`;
       }
     }
@@ -1848,8 +1870,12 @@ export function createPlanningController() {
     if (st.initialized) return;
     st.initialized = true;
     bindEvents();
+    if (isStatic) {
+      const gifAnchor = $("btn-plan-gif")?.closest(".popover-anchor");
+      if (gifAnchor) gifAnchor.hidden = true;
+    }
     try {
-      const resp = await fetch("/api/planning/catalog");
+      const resp = await fetch(catalogUrl());
       if (!resp.ok) throw new Error("Sin bundle de planificación disponible");
       st.catalog = await resp.json();
       $("plan-empty").hidden = true;
