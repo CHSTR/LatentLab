@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LatentLab — Planning Observatory</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">latentlab</span>
+        <span class="run-pill">Planning Observatory</span>
+      </div>
+      <div class="topbar-spacer"></div>
+      <div class="topbar-actions">
+        <a href="https://github.com/CHSTR/LatentLab" class="btn-icon" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">GitHub</a>
+      </div>
+    </header>
+    <main id="view-planning" class="page-scroll">
+      <div class="container plan-container">
+        <section id="plan-empty" class="card empty-card" hidden>
+          <div class="empty-icon">◈</div>
+          <h2 class="card-title">Sin bundle de planificación cargado</h2>
+          <p id="plan-empty-msg" class="muted">Pasa <code class="mono">--planning-dir /ruta/a/planning_runs</code> al iniciar <code class="mono">latentlab serve</code>.</p>
+        </section>
+
+        <div id="plan-workspace" class="plan-workspace">
+          <!-- Control toolbar -->
+          <section class="card plan-toolbar">
+            <div class="plan-row">
+              <label class="field-inline">
+                <span class="field-label">Entorno</span>
+                <select id="plan-task" class="select-compact"></select>
+              </label>
+              <label class="field-inline">
+                <span class="field-label">Benchmark</span>
+                <select id="plan-bench" class="select-compact"></select>
+              </label>
+              <label class="field-inline">
+                <span class="field-label">Episodio</span>
+                <select id="plan-ep" class="select-compact mono"></select>
+              </label>
+              <label class="field-inline">
+                <span class="field-label">Plan A</span>
+                <select id="plan-a" class="select-compact"></select>
+              </label>
+              <label class="plan-toggle-pill" title="Comparar dos planificadores en paralelo y en el mismo espacio PCA">
+                <input id="plan-compare" type="checkbox">
+                <span>Comparar</span>
+              </label>
+              <label id="plan-b-wrap" class="field-inline" hidden>
+                <span class="field-label">Plan B</span>
+                <select id="plan-b" class="select-compact"></select>
+              </label>
+              <span class="plan-spacer"></span>
+              <span id="plan-status" class="muted mono status-chip">—</span>
+            </div>
+
+            <div class="plan-row plan-row-sub">
+              <label class="plan-check">
+                <input id="plan-ghost" type="checkbox" checked>
+                <span>Fantasma imaginado</span>
+              </label>
+              <label class="field-inline">
+                <span class="field-label">Modo</span>
+                <select id="plan-ghost-mode" class="select-compact">
+                  <option value="tint" selected>Tinte naranja</option>
+                  <option value="blend">Blend lineal</option>
+                  <option value="diff">Mapa diff</option>
+                </select>
+              </label>
+              <label class="field-inline">
+                <span class="field-label">Opacidad</span>
+                <input id="plan-ghost-alpha" type="range" min="0.1" max="0.95" step="0.05" value="0.52" style="width:88px;">
+              </label>
+              <label class="plan-check">
+                <input id="plan-fan" type="checkbox" checked>
+                <span>Abanico</span>
+              </label>
+              <label class="plan-check">
+                <input id="plan-drift" type="checkbox" checked>
+                <span>Brecha</span>
+              </label>
+              <label class="plan-check">
+                <input id="plan-goal" type="checkbox" checked>
+                <span>Meta</span>
+              </label>
+              <span class="plan-spacer"></span>
+              <div class="popover-anchor">
+                <button id="btn-plan-gif" type="button" class="btn-icon plan-gif-btn">⤓ Exportar GIF</button>
+                <div id="plan-gif-popover" class="popover plan-gif-popover" hidden>
+                  <label class="pop-field">
+                    <span>PCA del GIF</span>
+                    <select id="gif-pca-dims">
+                      <option value="2">2D</option>
+                      <option value="3">3D (ángulo actual)</option>
+                    </select>
+                  </label>
+                  <label class="pop-field">
+                    <span>Velocidad (fps)</span>
+                    <select id="gif-fps">
+                      <option value="1">1 fps</option>
+                      <option value="2" selected>2 fps</option>
+                      <option value="3">3 fps</option>
+                      <option value="5">5 fps</option>
+                    </select>
+                  </label>
+                  <label class="pop-check">
+                    <input id="gif-show-map" type="checkbox" checked>
+                    <span>Mapa latente 192-D</span>
+                  </label>
+                  <label class="pop-check">
+                    <input id="gif-show-charts" type="checkbox" checked>
+                    <span>Curvas V y brecha</span>
+                  </label>
+                  <button id="btn-plan-gif-go" type="button" class="btn-icon plan-gif-go">Generar y descargar</button>
+                  <div id="plan-gif-status" class="muted mono" style="font-size:10.5px;"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- KPI strip -->
+          <section id="plan-kpis" class="kpi-grid"></section>
+
+          <!-- Hero Stage: Real+Ghost (+ Compare B) | Interactive 2D/3D PCA | 192-D latent vector -->
+          <section class="plan-hero-grid">
+            <article id="plan-panel-a" class="card plan-img-card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 id="plan-title-a" class="card-title">Planner A</h2>
+                  <p id="plan-meta-a" class="card-sub mono">—</p>
+                </div>
+                <span id="plan-badge-a" class="plan-badge">—</span>
+              </div>
+              <div class="plan-canvas-wrap">
+                <canvas id="plan-canvas-a" class="plan-img-canvas"></canvas>
+              </div>
+            </article>
+
+            <article id="plan-panel-b" class="card plan-img-card" hidden>
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 id="plan-title-b" class="card-title">Planner B</h2>
+                  <p id="plan-meta-b" class="card-sub mono">—</p>
+                </div>
+                <span id="plan-badge-b" class="plan-badge">—</span>
+              </div>
+              <div class="plan-canvas-wrap">
+                <canvas id="plan-canvas-b" class="plan-img-canvas"></canvas>
+              </div>
+            </article>
+
+            <article class="card plan-pca-card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-title">Espacio Latente PCA</h2>
+                  <p id="plan-pca-meta" class="card-sub mono">PC1 · PC2 · PC3</p>
+                </div>
+                <div class="card-controls">
+                  <label class="plan-opacity-ctrl" title="Opacidad de los puntos de fondo del espacio latente">
+                    <span class="field-label">Puntos</span>
+                    <input id="plan-pca-opacity" type="range" min="0" max="100" step="5" value="35" autocomplete="off" aria-label="Opacidad de puntos PCA">
+                    <span id="plan-pca-opacity-val" class="mono muted">35%</span>
+                  </label>
+                  <div class="seg-mini" role="group" aria-label="PCA dims">
+                    <button type="button" class="plan-dim-btn seg-mini-btn active" data-pdims="2">2D</button>
+                    <button type="button" class="plan-dim-btn seg-mini-btn" data-pdims="3">3D</button>
+                  </div>
+                  <button id="btn-plan-reset-cam" type="button" class="btn-icon" title="Reset cámara">↺</button>
+                </div>
+              </div>
+              <div class="plan-pca-wrap">
+                <canvas id="plan-pca-canvas" class="plan-pca-canvas"></canvas>
+              </div>
+              <div id="plan-pca-legend" class="plan-pca-legend muted"></div>
+              <div id="plan-cand-bar" class="plan-cand-bar">
+                <div id="plan-cand-detail" class="plan-cand-detail">
+                  <div class="plan-cand-thumb-wrap">
+                    <img id="plan-cand-thumb" class="plan-cand-thumb" alt="Rama seleccionada" hidden>
+                    <div id="plan-cand-noimg" class="plan-cand-noimg">Sin img</div>
+                  </div>
+                  <div class="plan-cand-info">
+                    <div id="plan-cand-title" class="mono plan-cand-title">—</div>
+                    <div id="plan-cand-metrics" class="mono muted plan-cand-metrics">—</div>
+                    <div class="plan-cand-actions">
+                      <button id="btn-cand-prev" type="button" class="btn-icon plan-cand-btn" title="Opción imaginada anterior">←</button>
+                      <button id="btn-cand-next" type="button" class="btn-icon plan-cand-btn" title="Siguiente opción imaginada">→</button>
+                      <button id="btn-cand-ghost" type="button" class="btn-icon plan-cand-btn" title="Superponer esta rama en el canvas Real+Fantasma">Ver fantasma</button>
+                      <button id="btn-cand-clear" type="button" class="btn-icon plan-cand-btn" title="Volver al ganador (Esc)">✕</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <article id="plan-vec-panel" class="card plan-vec-card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-title">Real vs Imaginado</h2>
+                  <p id="plan-vec-sub" class="card-sub mono">cos=— · L2=—</p>
+                </div>
+              </div>
+              <div class="plan-mini-pair">
+                <div>
+                  <div class="plan-mini-lbl">Solo real</div>
+                  <img id="plan-mini-real" alt="Frame real" class="plan-mini-img">
+                </div>
+                <div>
+                  <div id="plan-mini-imag-lbl" class="plan-mini-lbl" style="color:#f97316">Solo imaginado</div>
+                  <img id="plan-mini-imag" alt="Frame imaginado" class="plan-mini-img">
+                </div>
+              </div>
+              <details class="plan-vec-details">
+                <summary class="plan-vec-summary">Vector Latente 192-D (heatmaps 12×16)</summary>
+                <div class="plan-vec-stack">
+                  <div>
+                    <div class="plan-mini-lbl mono">z_real(t)</div>
+                    <canvas id="plan-vec-real" class="plan-vec-canvas"></canvas>
+                  </div>
+                  <div>
+                    <div id="plan-vec-imag-lbl" class="plan-mini-lbl mono" style="color:#f97316">ẑ_imag(t)</div>
+                    <canvas id="plan-vec-imag" class="plan-vec-canvas"></canvas>
+                  </div>
+                  <div>
+                    <div id="plan-vec-diff-lbl" class="plan-mini-lbl mono" style="color:#f43f5e">|ẑ - z|</div>
+                    <canvas id="plan-vec-diff" class="plan-vec-canvas"></canvas>
+                  </div>
+                </div>
+              </details>
+            </article>
+          </section>
+
+          <!-- Synced live charts (collapsed by default) -->
+          <details id="plan-charts-details" class="plan-charts-details">
+            <summary class="plan-charts-summary">Curvas de diagnóstico (Value · Brecha latente · Guarded / WM calls)</summary>
+            <section class="plan-charts-grid">
+              <article class="card">
+                <div class="card-header">
+                  <div class="card-title-group">
+                    <h2 id="plan-chart-1-title" class="card-title">Value V(z, z_g)</h2>
+                    <p id="plan-chart-1-sub" class="card-sub">Bandas: azul = Modo Flow · rojo = Value Switch</p>
+                  </div>
+                </div>
+                <canvas id="plan-chart-v" class="plan-chart-canvas"></canvas>
+              </article>
+              <article class="card">
+                <div class="card-header">
+                  <div class="card-title-group">
+                    <h2 id="plan-chart-2-title" class="card-title">Brecha latente ||ẑ - z_real||</h2>
+                    <p id="plan-chart-2-sub" class="card-sub">Divergencia entre predicción del WM congelado y observación real</p>
+                  </div>
+                </div>
+                <canvas id="plan-chart-r" class="plan-chart-canvas"></canvas>
+              </article>
+              <article class="card">
+                <div class="card-header">
+                  <div class="card-title-group">
+                    <h2 id="plan-chart-3-title" class="card-title">Regla Guarded por replan (ΔJ vs δ)</h2>
+                    <p id="plan-chart-3-sub" class="card-sub">Azul = Modo Flow guardado · rojo = Value Switch (ΔJ ≥ δ)</p>
+                  </div>
+                </div>
+                <canvas id="plan-chart-h" class="plan-chart-canvas"></canvas>
+              </article>
+            </section>
+          </details>
+
+          <!-- Compact horizontal playback dock -->
+          <div class="plan-dock">
+            <button id="btn-plan-prev" type="button" class="btn-icon" title="Paso anterior (←)">←</button>
+            <button id="btn-plan-play" type="button" class="dock-play" title="Reproducir / Pausar (Space)">▶</button>
+            <button id="btn-plan-next" type="button" class="btn-icon" title="Siguiente paso (→)">→</button>
+            <input id="plan-scrubber" type="range" min="0" max="0" value="0" class="plan-scrubber" aria-label="Scrub episode timeline">
+            <span id="plan-t-label" class="mono muted" style="min-width:105px;">t=0 (0/0)</span>
+            <label class="field-inline">
+              <span class="field-label">Vel.</span>
+              <select id="plan-speed" class="select-compact">
+                <option value="1">1 fps</option>
+                <option value="2" selected>2 fps</option>
+                <option value="4">4 fps</option>
+                <option value="8">8 fps</option>
+              </select>
+            </label>
+            <label class="plan-check">
+              <input id="plan-loop" type="checkbox" checked>
+              <span>Loop</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+  <script>
+    window.PLANNING_STATIC_BASE = "./data";
+  </script>
+  <script type="module">
+    import { createPlanningController } from "./planning.js";
+    const ctrl = createPlanningController();
+    window.addEventListener("keydown", (e) => ctrl.handleKey(e));
+    window.addEventListener("resize", () => ctrl.resize());
+    ctrl.activate();
+  </script>
+</body>
+</html>

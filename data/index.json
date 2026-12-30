@@ -1,0 +1,1398 @@
+{
+  "version": 2,
+  "schema": "guarded_flow_v",
+  "tasks": [
+    {
+      "id": "pusht",
+      "label": "PushT (LeWM + SADL)",
+      "schema": "guarded_flow_v",
+      "guard_margin": 0.5,
+      "eval_horizon": 2,
+      "num_samples": 16,
+      "receding_horizon": 1,
+      "ev_ratio": [
+        0.0419,
+        0.0406,
+        0.0394
+      ],
+      "planners": [
+        {
+          "id": "guarded_flow_v",
+          "short": "G",
+          "label": "Guarded Flow+V (Propuesta)",
+          "kind": "guarded"
+        },
+        {
+          "id": "flow_only",
+          "short": "F",
+          "label": "Flow solo (\u03c0 modo, K=1)",
+          "kind": "direct"
+        },
+        {
+          "id": "intact_posthoc",
+          "short": "I",
+          "label": "INTACT post-hoc Direct",
+          "kind": "direct"
+        },
+        {
+          "id": "intact_guarded_a",
+          "short": "IA",
+          "label": "INTACT Guarded A (128\u00d73)",
+          "kind": "search"
+        },
+        {
+          "id": "cem",
+          "short": "C",
+          "label": "CEM 300\u00d730 (L2)",
+          "kind": "search"
+        }
+      ],
+      "benchmarks": [
+        {
+          "id": "same_ep_offset50",
+          "label": "Offset = 50 pasos",
+          "budget": 100,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 2,
+              "label": "Ep 2",
+              "goal_img": "same_ep_offset50_ep2_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 95,
+                  "wm_calls": 608,
+                  "mode_plans": 11,
+                  "switch_plans": 8,
+                  "plans": 19
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 76,
+                  "wm_calls": 0,
+                  "mode_plans": 16,
+                  "switch_plans": 0,
+                  "plans": 16
+                },
+                "intact_posthoc": {
+                  "label": "INTACT post-hoc Direct",
+                  "short": "I",
+                  "kind": "direct",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 20,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                },
+                "intact_guarded_a": {
+                  "label": "INTACT Guarded A (128\u00d73)",
+                  "short": "IA",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 7720,
+                  "mode_plans": 0,
+                  "switch_plans": 4,
+                  "plans": 4
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 180000,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "same_ep_offset25",
+          "label": "Offset = 25 pasos",
+          "budget": 50,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 1,
+              "label": "Ep 1",
+              "goal_img": "same_ep_offset25_ep1_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 25,
+                  "wm_calls": 160,
+                  "mode_plans": 5,
+                  "switch_plans": 0,
+                  "plans": 5
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 25,
+                  "wm_calls": 0,
+                  "mode_plans": 5,
+                  "switch_plans": 0,
+                  "plans": 5
+                },
+                "intact_posthoc": {
+                  "label": "INTACT post-hoc Direct",
+                  "short": "I",
+                  "kind": "direct",
+                  "success": false,
+                  "blk_success": true,
+                  "actions": 50,
+                  "wm_calls": 10,
+                  "mode_plans": 2,
+                  "switch_plans": 0,
+                  "plans": 2
+                },
+                "intact_guarded_a": {
+                  "label": "INTACT Guarded A (128\u00d73)",
+                  "short": "IA",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": true,
+                  "actions": 50,
+                  "wm_calls": 3860,
+                  "mode_plans": 0,
+                  "switch_plans": 2,
+                  "plans": 2
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 24,
+                  "wm_calls": 45000,
+                  "mode_plans": 1,
+                  "switch_plans": 0,
+                  "plans": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "cross_ep_goals",
+          "label": "Metas de otro episodio",
+          "budget": 100,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 7,
+              "label": "Ep 7",
+              "goal_img": "cross_ep_goals_ep7_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 85,
+                  "wm_calls": 544,
+                  "mode_plans": 7,
+                  "switch_plans": 10,
+                  "plans": 17
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 0,
+                  "mode_plans": 20,
+                  "switch_plans": 0,
+                  "plans": 20
+                },
+                "intact_posthoc": {
+                  "label": "INTACT post-hoc Direct",
+                  "short": "I",
+                  "kind": "direct",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 20,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                },
+                "intact_guarded_a": {
+                  "label": "INTACT Guarded A (128\u00d73)",
+                  "short": "IA",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 7720,
+                  "mode_plans": 0,
+                  "switch_plans": 4,
+                  "plans": 4
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 180000,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "base_task": "pusht"
+    },
+    {
+      "id": "slow_svreg__pusht",
+      "label": "PushT (LeWM + SADL + SlowSVReg)",
+      "schema": "guarded_flow_v",
+      "guard_margin": 0.5,
+      "eval_horizon": 2,
+      "num_samples": 16,
+      "receding_horizon": 1,
+      "ev_ratio": [
+        0.3036,
+        0.2189,
+        0.119
+      ],
+      "planners": [
+        {
+          "id": "guarded_flow_v",
+          "short": "G",
+          "label": "Guarded Flow+V (Propuesta)",
+          "kind": "guarded"
+        },
+        {
+          "id": "flow_only",
+          "short": "F",
+          "label": "Flow solo (\u03c0 modo, K=1)",
+          "kind": "direct"
+        },
+        {
+          "id": "cem",
+          "short": "C",
+          "label": "CEM 300\u00d730 (L2)",
+          "kind": "search"
+        }
+      ],
+      "benchmarks": [
+        {
+          "id": "same_ep_offset50",
+          "label": "Offset = 50 pasos",
+          "budget": 100,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 7,
+              "label": "Ep 7",
+              "goal_img": "same_ep_offset50_ep7_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 75,
+                  "wm_calls": 480,
+                  "mode_plans": 7,
+                  "switch_plans": 8,
+                  "plans": 15
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": false,
+                  "blk_success": true,
+                  "actions": 100,
+                  "wm_calls": 0,
+                  "mode_plans": 20,
+                  "switch_plans": 0,
+                  "plans": 20
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": true,
+                  "actions": 100,
+                  "wm_calls": 180000,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "same_ep_offset25",
+          "label": "Offset = 25 pasos",
+          "budget": 50,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 3,
+              "label": "Ep 3",
+              "goal_img": "same_ep_offset25_ep3_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 48,
+                  "wm_calls": 320,
+                  "mode_plans": 8,
+                  "switch_plans": 2,
+                  "plans": 10
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": false,
+                  "blk_success": true,
+                  "actions": 50,
+                  "wm_calls": 0,
+                  "mode_plans": 10,
+                  "switch_plans": 0,
+                  "plans": 10
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 26,
+                  "wm_calls": 90000,
+                  "mode_plans": 2,
+                  "switch_plans": 0,
+                  "plans": 2
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "cross_ep_goals",
+          "label": "Metas de otro episodio",
+          "budget": 100,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 2,
+              "label": "Ep 2",
+              "goal_img": "cross_ep_goals_ep2_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 640,
+                  "mode_plans": 2,
+                  "switch_plans": 18,
+                  "plans": 20
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 0,
+                  "mode_plans": 20,
+                  "switch_plans": 0,
+                  "plans": 20
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 180000,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "base_task": "pusht"
+    },
+    {
+      "id": "tworoom",
+      "label": "TwoRoom (LeWM + SADL)",
+      "schema": "guarded_flow_v",
+      "guard_margin": 0.5,
+      "eval_horizon": 2,
+      "num_samples": 16,
+      "receding_horizon": 1,
+      "ev_ratio": [
+        0.102,
+        0.0962,
+        0.0896
+      ],
+      "planners": [
+        {
+          "id": "guarded_flow_v",
+          "short": "G",
+          "label": "Guarded Flow+V (Propuesta)",
+          "kind": "guarded"
+        },
+        {
+          "id": "flow_only",
+          "short": "F",
+          "label": "Flow solo (\u03c0 modo, K=1)",
+          "kind": "direct"
+        },
+        {
+          "id": "intact_posthoc",
+          "short": "I",
+          "label": "INTACT post-hoc Direct",
+          "kind": "direct"
+        },
+        {
+          "id": "intact_guarded_a",
+          "short": "IA",
+          "label": "INTACT Guarded A (128\u00d73)",
+          "kind": "search"
+        },
+        {
+          "id": "cem",
+          "short": "C",
+          "label": "CEM 300\u00d730 (L2)",
+          "kind": "search"
+        }
+      ],
+      "benchmarks": [
+        {
+          "id": "cross_room_goals",
+          "label": "Cruzar pared (cross-room)",
+          "budget": 100,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 0,
+              "label": "Ep 0",
+              "goal_img": "cross_room_goals_ep0_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 59,
+                  "wm_calls": 384,
+                  "mode_plans": 11,
+                  "switch_plans": 1,
+                  "plans": 12
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 61,
+                  "wm_calls": 0,
+                  "mode_plans": 13,
+                  "switch_plans": 0,
+                  "plans": 13
+                },
+                "intact_posthoc": {
+                  "label": "INTACT post-hoc Direct",
+                  "short": "I",
+                  "kind": "direct",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 20,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                },
+                "intact_guarded_a": {
+                  "label": "INTACT Guarded A (128\u00d73)",
+                  "short": "IA",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 7720,
+                  "mode_plans": 0,
+                  "switch_plans": 4,
+                  "plans": 4
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 180000,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "same_ep_offset50",
+          "label": "Offset = 50 pasos",
+          "budget": 100,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 0,
+              "label": "Ep 0",
+              "goal_img": "same_ep_offset50_ep0_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 20,
+                  "wm_calls": 128,
+                  "mode_plans": 3,
+                  "switch_plans": 1,
+                  "plans": 4
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 24,
+                  "wm_calls": 0,
+                  "mode_plans": 5,
+                  "switch_plans": 0,
+                  "plans": 5
+                },
+                "intact_posthoc": {
+                  "label": "INTACT post-hoc Direct",
+                  "short": "I",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 36,
+                  "wm_calls": 10,
+                  "mode_plans": 2,
+                  "switch_plans": 0,
+                  "plans": 2
+                },
+                "intact_guarded_a": {
+                  "label": "INTACT Guarded A (128\u00d73)",
+                  "short": "IA",
+                  "kind": "search",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 36,
+                  "wm_calls": 3860,
+                  "mode_plans": 0,
+                  "switch_plans": 2,
+                  "plans": 2
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 180000,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "same_ep_offset25",
+          "label": "Offset = 25 pasos",
+          "budget": 50,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 8,
+              "label": "Ep 8",
+              "goal_img": "same_ep_offset25_ep8_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 19,
+                  "wm_calls": 128,
+                  "mode_plans": 3,
+                  "switch_plans": 1,
+                  "plans": 4
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 23,
+                  "wm_calls": 0,
+                  "mode_plans": 5,
+                  "switch_plans": 0,
+                  "plans": 5
+                },
+                "intact_posthoc": {
+                  "label": "INTACT post-hoc Direct",
+                  "short": "I",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 34,
+                  "wm_calls": 10,
+                  "mode_plans": 2,
+                  "switch_plans": 0,
+                  "plans": 2
+                },
+                "intact_guarded_a": {
+                  "label": "INTACT Guarded A (128\u00d73)",
+                  "short": "IA",
+                  "kind": "search",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 43,
+                  "wm_calls": 3860,
+                  "mode_plans": 1,
+                  "switch_plans": 1,
+                  "plans": 2
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 50,
+                  "wm_calls": 90000,
+                  "mode_plans": 2,
+                  "switch_plans": 0,
+                  "plans": 2
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "base_task": "tworoom"
+    },
+    {
+      "id": "slow_svreg__tworoom",
+      "label": "TwoRoom (LeWM + SADL + SlowSVReg)",
+      "schema": "guarded_flow_v",
+      "guard_margin": 0.5,
+      "eval_horizon": 2,
+      "num_samples": 16,
+      "receding_horizon": 1,
+      "ev_ratio": [
+        0.4106,
+        0.3627,
+        0.1
+      ],
+      "planners": [
+        {
+          "id": "guarded_flow_v",
+          "short": "G",
+          "label": "Guarded Flow+V (Propuesta)",
+          "kind": "guarded"
+        },
+        {
+          "id": "flow_only",
+          "short": "F",
+          "label": "Flow solo (\u03c0 modo, K=1)",
+          "kind": "direct"
+        },
+        {
+          "id": "cem",
+          "short": "C",
+          "label": "CEM 300\u00d730 (L2)",
+          "kind": "search"
+        }
+      ],
+      "benchmarks": [
+        {
+          "id": "cross_room_goals",
+          "label": "Cruzar pared (cross-room)",
+          "budget": 100,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 6,
+              "label": "Ep 6",
+              "goal_img": "cross_room_goals_ep6_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 37,
+                  "wm_calls": 256,
+                  "mode_plans": 6,
+                  "switch_plans": 2,
+                  "plans": 8
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 44,
+                  "wm_calls": 0,
+                  "mode_plans": 9,
+                  "switch_plans": 0,
+                  "plans": 9
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 100,
+                  "wm_calls": 180000,
+                  "mode_plans": 4,
+                  "switch_plans": 0,
+                  "plans": 4
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "same_ep_offset50",
+          "label": "Offset = 50 pasos",
+          "budget": 100,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 0,
+              "label": "Ep 0",
+              "goal_img": "same_ep_offset50_ep0_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 20,
+                  "wm_calls": 128,
+                  "mode_plans": 3,
+                  "switch_plans": 1,
+                  "plans": 4
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 24,
+                  "wm_calls": 0,
+                  "mode_plans": 5,
+                  "switch_plans": 0,
+                  "plans": 5
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 24,
+                  "wm_calls": 45000,
+                  "mode_plans": 1,
+                  "switch_plans": 0,
+                  "plans": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "same_ep_offset25",
+          "label": "Offset = 25 pasos",
+          "budget": 50,
+          "unit": "px",
+          "episodes": [
+            {
+              "ep_idx": 8,
+              "label": "Ep 8",
+              "goal_img": "same_ep_offset25_ep8_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 24,
+                  "wm_calls": 160,
+                  "mode_plans": 4,
+                  "switch_plans": 1,
+                  "plans": 5
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 27,
+                  "wm_calls": 0,
+                  "mode_plans": 6,
+                  "switch_plans": 0,
+                  "plans": 6
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 24,
+                  "wm_calls": 45000,
+                  "mode_plans": 1,
+                  "switch_plans": 0,
+                  "plans": 1
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "base_task": "tworoom"
+    },
+    {
+      "id": "cube",
+      "label": "Cube 3D (LeWM + SADL)",
+      "schema": "guarded_flow_v",
+      "guard_margin": 0.5,
+      "eval_horizon": 2,
+      "num_samples": 16,
+      "receding_horizon": 1,
+      "ev_ratio": [
+        0.0346,
+        0.0331,
+        0.0324
+      ],
+      "planners": [
+        {
+          "id": "guarded_flow_v",
+          "short": "G",
+          "label": "Guarded Flow+V (Propuesta)",
+          "kind": "guarded"
+        },
+        {
+          "id": "flow_only",
+          "short": "F",
+          "label": "Flow solo (\u03c0 modo, K=1)",
+          "kind": "direct"
+        },
+        {
+          "id": "intact_posthoc",
+          "short": "I",
+          "label": "INTACT post-hoc Direct",
+          "kind": "direct"
+        },
+        {
+          "id": "intact_guarded_a",
+          "short": "IA",
+          "label": "INTACT Guarded A (128\u00d73)",
+          "kind": "search"
+        },
+        {
+          "id": "cem",
+          "short": "C",
+          "label": "CEM 300\u00d730 (L2)",
+          "kind": "search"
+        }
+      ],
+      "benchmarks": [
+        {
+          "id": "same_ep_offset60",
+          "label": "Offset = 60 (horizonte largo)",
+          "budget": 120,
+          "unit": "cm",
+          "episodes": [
+            {
+              "ep_idx": 16,
+              "label": "Ep 16",
+              "goal_img": "same_ep_offset60_ep16_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 34,
+                  "wm_calls": 224,
+                  "mode_plans": 5,
+                  "switch_plans": 2,
+                  "plans": 7
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 34,
+                  "wm_calls": 0,
+                  "mode_plans": 7,
+                  "switch_plans": 0,
+                  "plans": 7
+                },
+                "intact_posthoc": {
+                  "label": "INTACT post-hoc Direct",
+                  "short": "I",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 29,
+                  "wm_calls": 10,
+                  "mode_plans": 2,
+                  "switch_plans": 0,
+                  "plans": 2
+                },
+                "intact_guarded_a": {
+                  "label": "INTACT Guarded A (128\u00d73)",
+                  "short": "IA",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 120,
+                  "wm_calls": 9650,
+                  "mode_plans": 0,
+                  "switch_plans": 5,
+                  "plans": 5
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 120,
+                  "wm_calls": 225000,
+                  "mode_plans": 5,
+                  "switch_plans": 0,
+                  "plans": 5
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "cross_ep_goals",
+          "label": "Metas de otro episodio",
+          "budget": 120,
+          "unit": "cm",
+          "episodes": [
+            {
+              "ep_idx": 16,
+              "label": "Ep 16",
+              "goal_img": "cross_ep_goals_ep16_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 38,
+                  "wm_calls": 256,
+                  "mode_plans": 3,
+                  "switch_plans": 5,
+                  "plans": 8
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 37,
+                  "wm_calls": 0,
+                  "mode_plans": 8,
+                  "switch_plans": 0,
+                  "plans": 8
+                },
+                "intact_posthoc": {
+                  "label": "INTACT post-hoc Direct",
+                  "short": "I",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 38,
+                  "wm_calls": 10,
+                  "mode_plans": 2,
+                  "switch_plans": 0,
+                  "plans": 2
+                },
+                "intact_guarded_a": {
+                  "label": "INTACT Guarded A (128\u00d73)",
+                  "short": "IA",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 120,
+                  "wm_calls": 9650,
+                  "mode_plans": 0,
+                  "switch_plans": 5,
+                  "plans": 5
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 120,
+                  "wm_calls": 225000,
+                  "mode_plans": 5,
+                  "switch_plans": 0,
+                  "plans": 5
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "same_ep_offset25",
+          "label": "Offset = 25 (protocolo SADL)",
+          "budget": 50,
+          "unit": "cm",
+          "episodes": [
+            {
+              "ep_idx": 8,
+              "label": "Ep 8",
+              "goal_img": "same_ep_offset25_ep8_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 23,
+                  "wm_calls": 160,
+                  "mode_plans": 2,
+                  "switch_plans": 3,
+                  "plans": 5
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 26,
+                  "wm_calls": 0,
+                  "mode_plans": 6,
+                  "switch_plans": 0,
+                  "plans": 6
+                },
+                "intact_posthoc": {
+                  "label": "INTACT post-hoc Direct",
+                  "short": "I",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 24,
+                  "wm_calls": 5,
+                  "mode_plans": 1,
+                  "switch_plans": 0,
+                  "plans": 1
+                },
+                "intact_guarded_a": {
+                  "label": "INTACT Guarded A (128\u00d73)",
+                  "short": "IA",
+                  "kind": "search",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 24,
+                  "wm_calls": 1930,
+                  "mode_plans": 0,
+                  "switch_plans": 1,
+                  "plans": 1
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 50,
+                  "wm_calls": 90000,
+                  "mode_plans": 2,
+                  "switch_plans": 0,
+                  "plans": 2
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "base_task": "cube"
+    },
+    {
+      "id": "slow_svreg__cube",
+      "label": "Cube 3D (LeWM + SADL + SlowSVReg)",
+      "schema": "guarded_flow_v",
+      "guard_margin": 0.5,
+      "eval_horizon": 2,
+      "num_samples": 16,
+      "receding_horizon": 1,
+      "ev_ratio": [
+        0.5018,
+        0.1696,
+        0.1026
+      ],
+      "planners": [
+        {
+          "id": "guarded_flow_v",
+          "short": "G",
+          "label": "Guarded Flow+V (Propuesta)",
+          "kind": "guarded"
+        },
+        {
+          "id": "flow_only",
+          "short": "F",
+          "label": "Flow solo (\u03c0 modo, K=1)",
+          "kind": "direct"
+        },
+        {
+          "id": "cem",
+          "short": "C",
+          "label": "CEM 300\u00d730 (L2)",
+          "kind": "search"
+        }
+      ],
+      "benchmarks": [
+        {
+          "id": "same_ep_offset60",
+          "label": "Offset = 60 (horizonte largo)",
+          "budget": 120,
+          "unit": "cm",
+          "episodes": [
+            {
+              "ep_idx": 12,
+              "label": "Ep 12",
+              "goal_img": "same_ep_offset60_ep12_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 29,
+                  "wm_calls": 192,
+                  "mode_plans": 3,
+                  "switch_plans": 3,
+                  "plans": 6
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 32,
+                  "wm_calls": 0,
+                  "mode_plans": 7,
+                  "switch_plans": 0,
+                  "plans": 7
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 120,
+                  "wm_calls": 225000,
+                  "mode_plans": 5,
+                  "switch_plans": 0,
+                  "plans": 5
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "cross_ep_goals",
+          "label": "Metas de otro episodio",
+          "budget": 120,
+          "unit": "cm",
+          "episodes": [
+            {
+              "ep_idx": 16,
+              "label": "Ep 16",
+              "goal_img": "cross_ep_goals_ep16_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 36,
+                  "wm_calls": 256,
+                  "mode_plans": 8,
+                  "switch_plans": 0,
+                  "plans": 8
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 36,
+                  "wm_calls": 0,
+                  "mode_plans": 8,
+                  "switch_plans": 0,
+                  "plans": 8
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 120,
+                  "wm_calls": 225000,
+                  "mode_plans": 5,
+                  "switch_plans": 0,
+                  "plans": 5
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "same_ep_offset25",
+          "label": "Offset = 25 (protocolo SADL)",
+          "budget": 50,
+          "unit": "cm",
+          "episodes": [
+            {
+              "ep_idx": 8,
+              "label": "Ep 8",
+              "goal_img": "same_ep_offset25_ep8_goal.jpg",
+              "planners": {
+                "guarded_flow_v": {
+                  "label": "Guarded Flow+V (Propuesta)",
+                  "short": "G",
+                  "kind": "guarded",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 23,
+                  "wm_calls": 160,
+                  "mode_plans": 4,
+                  "switch_plans": 1,
+                  "plans": 5
+                },
+                "flow_only": {
+                  "label": "Flow solo (\u03c0 modo, K=1)",
+                  "short": "F",
+                  "kind": "direct",
+                  "success": true,
+                  "blk_success": true,
+                  "actions": 26,
+                  "wm_calls": 0,
+                  "mode_plans": 6,
+                  "switch_plans": 0,
+                  "plans": 6
+                },
+                "cem": {
+                  "label": "CEM 300\u00d730 (L2)",
+                  "short": "C",
+                  "kind": "search",
+                  "success": false,
+                  "blk_success": false,
+                  "actions": 50,
+                  "wm_calls": 90000,
+                  "mode_plans": 2,
+                  "switch_plans": 0,
+                  "plans": 2
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "base_task": "cube"
+    }
+  ]
+}
