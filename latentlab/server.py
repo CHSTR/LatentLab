@@ -4,6 +4,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import threading
 from typing import Any, Mapping, Sequence
@@ -39,6 +40,7 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/flow.js": ("flow.js", "text/javascript; charset=utf-8"),
     "/viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
     "/attention.js": ("attention.js", "text/javascript; charset=utf-8"),
+    "/planning.js": ("planning.js", "text/javascript; charset=utf-8"),
     "/vendor/three.module.js": ("vendor/three.module.js", "text/javascript; charset=utf-8"),
     "/vendor/OrbitControls.js": ("vendor/OrbitControls.js", "text/javascript; charset=utf-8"),
 }
@@ -76,12 +78,40 @@ class ObservatoryBackend:
         max_cache_entries: int = 32,
         group_col: str | None = None,
         state_col: str | Sequence[str] | None = None,
+        planning_dir: str | Path | Sequence[str | Path | tuple[str | None, str | Path]] | None = None,
     ) -> None:
+        from latentlab.planning import MultiPlanningStore, PlanningStore, open_planning_store
+
+        self.planning_store: PlanningStore | MultiPlanningStore | None = None
+        if planning_dir is not None:
+            self.planning_store = open_planning_store(planning_dir)
+        else:
+            env_plan = os.environ.get("FVP_PLANNING_DIR")
+            if env_plan:
+                specs = [s.strip() for s in env_plan.split(os.pathsep) if s.strip()]
+                valid_specs = []
+                for s in specs:
+                    p = Path(s.split("=", 1)[-1] if "=" in s and not Path(s).expanduser().exists() else s).expanduser()
+                    if (p / "index.json").exists():
+                        valid_specs.append(s)
+                if valid_specs:
+                    self.planning_store = open_planning_store(valid_specs)
+            else:
+                avp_root = Path("/run/media/chr/phd/math_ideas/adaptive_value_planner")
+                discovered: list[tuple[str | None, Path]] = []
+                if (avp_root / "planning_runs" / "index.json").exists():
+                    discovered.append(("LeWM + SADL", avp_root / "planning_runs"))
+                if avp_root.exists():
+                    for work_dir in sorted(avp_root.glob("work_*")):
+                        pr = work_dir / "planning_runs"
+                        if (pr / "index.json").exists():
+                            discovered.append((None, pr))
+                if discovered:
+                    self.planning_store = open_planning_store(discovered)
+
         if runs is not None:
             entries = list(runs)
-        else:
-            if store is None:
-                raise ValueError("Either store or runs must be provided")
+        elif store is not None:
             meta_a = store.read_meta()
             entries = [
                 RunEntry(
@@ -99,19 +129,23 @@ class ObservatoryBackend:
                         store=compare_store,
                     )
                 )
-        if not entries:
-            raise ValueError("At least one run is required")
+        elif self.planning_store is not None:
+            entries = []
+        else:
+            raise ValueError("Either store, runs, or planning_dir must be provided")
+        if not entries and self.planning_store is None:
+            raise ValueError("At least one run or planning_dir is required")
 
         self.runs: list[RunEntry] = entries
         self._runs_by_id: dict[str, RunEntry] = {e.id: e for e in self.runs}
-        self.store: RunStore = self.runs[0].store
+        self.store: RunStore | None = self.runs[0].store if self.runs else None
         self.compare_store: RunStore | None = self.runs[1].store if len(self.runs) >= 2 else None
         self.title = title
         # Episode column (auto-detected when None) and ground-truth state column(s) used by the
         # held-out Procrustes retrieval in pair comparisons and reports.
         self.group_col = group_col
         self.state_col = state_col
-        self.label_a = self.runs[0].label
+        self.label_a = self.runs[0].label if self.runs else "Planning"
         self.label_b = self.runs[1].label if len(self.runs) >= 2 else None
 
         self._lock = threading.RLock()
@@ -148,6 +182,28 @@ class ObservatoryBackend:
         }
 
     def run_info(self, run_id: str | None = None) -> dict[str, Any]:
+        if not self.runs:
+            return {
+                "version": 2,
+                "run_id": None,
+                "name": "planning-only",
+                "label": "Planning",
+                "title": self.title or "Planning Observatory",
+                "root": str(self.planning_store.root) if self.planning_store else "",
+                "model": {},
+                "num_samples": 0,
+                "has_images": False,
+                "has_texts": False,
+                "metadata_columns": [],
+                "metadata": {},
+                "texts": [],
+                "steps": [],
+                "updated_at": None,
+                "has_compare": False,
+                "compare": None,
+                "runs": [],
+                "has_planning": self.planning_store is not None,
+            }
         entry = self._get_entry(run_id)
         meta = entry.store.read_meta()
         all_runs = [self._entry_meta_dict(e) for e in self.runs]
@@ -171,7 +227,30 @@ class ObservatoryBackend:
             "has_compare": len(all_runs) >= 2,
             "compare": compare_info,
             "runs": all_runs,
+            "has_planning": self.planning_store is not None,
         }
+
+    def _require_planning(self):
+        if self.planning_store is None:
+            raise FileNotFoundError("No planning_runs bundle loaded (pass --planning-dir)")
+        return self.planning_store
+
+    def planning_catalog(self) -> dict[str, Any]:
+        return self._require_planning().catalog()
+
+    def planning_pca(self, task: str) -> dict[str, Any]:
+        return self._require_planning().load_pca(task)
+
+    def planning_episode(self, task: str, bench: str, ep_idx: int, planner: str | None = None) -> dict[str, Any]:
+        store = self._require_planning()
+        pl = planner or store.default_planner(task)
+        return store.load_episode(task, bench, ep_idx, pl)
+
+    def planning_frame_bytes(self, task: str, filename: str) -> bytes:
+        return self._require_planning().frame_bytes(task, filename)
+
+    def planning_export_gif(self, body: dict[str, Any]) -> tuple[bytes, str]:
+        return self._require_planning().export_gif(body)
 
     def evolution(self, run_id: str | None = None) -> dict[str, Any]:
         return self._get_entry(run_id).store.training_evolution()
@@ -948,6 +1027,28 @@ def make_handler(backend: ObservatoryBackend):
                 if path == "/api/report":
                     self._send_json(200, backend.report_api({}))
                     return
+                if path == "/api/planning/catalog":
+                    self._send_json(200, backend.planning_catalog())
+                    return
+                if path == "/api/planning/pca":
+                    task = qs.get("task", [""])[0]
+                    self._send_json(200, backend.planning_pca(task))
+                    return
+                if path == "/api/planning/episode":
+                    task = qs.get("task", [""])[0]
+                    bench = qs.get("bench", [""])[0]
+                    ep = int(qs.get("ep", ["0"])[0])
+                    planner = qs.get("planner", [""])[0] or None
+                    self._send_json(200, backend.planning_episode(task, bench, ep, planner))
+                    return
+                if path.startswith("/api/planning/frame/"):
+                    parts = path[len("/api/planning/frame/") :].split("/", 1)
+                    if len(parts) != 2:
+                        self._send_json(400, {"error": "Expected /api/planning/frame/<task>/<file>"})
+                        return
+                    data = backend.planning_frame_bytes(parts[0], parts[1])
+                    self._send_bytes(200, "image/jpeg", data)
+                    return
                 if path.startswith("/api/thumb/"):
                     idx = int(path[len("/api/thumb/") :])
                     data = backend.thumb_bytes(idx, run_id)
@@ -1006,6 +1107,19 @@ def make_handler(backend: ObservatoryBackend):
                     return
                 if path == "/api/attention":
                     self._send_json(200, backend.attention(body))
+                    return
+                if path == "/api/planning/export_gif":
+                    gif_bytes, fname = backend.planning_export_gif(body)
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/gif")
+                        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                        self.send_header("Content-Length", str(len(gif_bytes)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(gif_bytes)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
                     return
                 if path == "/api/report":
                     self._send_json(200, backend.report_api(body))
@@ -1070,15 +1184,25 @@ def create_server(
     port: int = 8765,
     group_col: str | None = None,
     state_col: str | Sequence[str] | None = None,
+    planning_dir: str | Path | Sequence[str | Path | tuple[str | None, str | Path]] | None = None,
 ) -> tuple[ThreadingHTTPServer, ObservatoryBackend]:
-    entries = _build_run_entries(
-        run_dir,
-        compare_dir=compare_dir,
-        runs=runs,
-        label_a=label_a,
-        label_b=label_b,
+    if run_dir is None and runs is None:
+        entries: list[RunEntry] = []
+    else:
+        entries = _build_run_entries(
+            run_dir,
+            compare_dir=compare_dir,
+            runs=runs,
+            label_a=label_a,
+            label_b=label_b,
+        )
+    backend = ObservatoryBackend(
+        runs=entries if entries else None,
+        title=title,
+        group_col=group_col,
+        state_col=state_col,
+        planning_dir=planning_dir,
     )
-    backend = ObservatoryBackend(runs=entries, title=title, group_col=group_col, state_col=state_col)
     server = ThreadingHTTPServer((host, int(port)), make_handler(backend))
     return server, backend
 
@@ -1096,8 +1220,9 @@ def serve(
     open_browser: bool = False,
     group_col: str | None = None,
     state_col: str | Sequence[str] | None = None,
+    planning_dir: str | Path | Sequence[str | Path | tuple[str | None, str | Path]] | None = None,
 ) -> None:
-    """Start the local latentlab observatory HTTP server (single run or N-way comparison)."""
+    """Start the local latentlab observatory HTTP server (single run, N-way comparison, or planning)."""
     server, backend = create_server(
         run_dir,
         compare_dir=compare_dir,
@@ -1109,10 +1234,11 @@ def serve(
         port=port,
         group_col=group_col,
         state_col=state_col,
+        planning_dir=planning_dir,
     )
     actual_host, actual_port = server.server_address[:2]
     url = f"http://{actual_host}:{actual_port}/"
-    names = " vs ".join(e.label for e in backend.runs)
+    names = " vs ".join(e.label for e in backend.runs) if backend.runs else "Planning Observatory"
     print(f"latentlab observatory serving [{names}] at {url}", flush=True)
     if open_browser:
         import webbrowser

@@ -9,6 +9,9 @@ import {
 import { classifyGradientNode, renderFlowGraph, renderVectorDial } from "./flow.js";
 import { createViewer } from "./viewer.js";
 import { drawAttentionOverlay, drawHeadGrid } from "./attention.js";
+import { createPlanningController } from "./planning.js";
+
+const planningCtrl = createPlanningController();
 
 const CAT_PALETTE = [
   "#60a5fa",
@@ -2535,6 +2538,7 @@ function setMode(mode) {
     byId("btn-play-flow").textContent = "▶";
   }
   if (mode !== "explore") stopTrajectoryPlayback();
+  if (mode !== "planning") planningCtrl.stop();
   if (mode === "attention" && state.selectedRow !== null) {
     state.attention.row = state.selectedRow;
   }
@@ -2544,6 +2548,7 @@ function setMode(mode) {
   byId("view-explore").hidden = mode !== "explore";
   byId("view-attention").hidden = mode !== "attention";
   byId("view-training").hidden = mode !== "training";
+  byId("view-planning").hidden = mode !== "planning";
   byId("view-compare").hidden = mode !== "compare";
 
   for (const [id, m] of [
@@ -2552,6 +2557,7 @@ function setMode(mode) {
     ["tab-explore", "explore"],
     ["tab-attention", "attention"],
     ["tab-training", "training"],
+    ["tab-planning", "planning"],
     ["tab-compare", "compare"],
   ]) {
     const btn = byId(id);
@@ -2590,6 +2596,8 @@ function setMode(mode) {
     requestAnimationFrame(() => renderAttentionView());
   } else if (mode === "training") {
     requestAnimationFrame(() => renderTrainingView());
+  } else if (mode === "planning") {
+    requestAnimationFrame(() => planningCtrl.activate());
   } else if (mode === "compare") {
     if (!state.compare.data) {
       fetchCompareRuns();
@@ -2696,6 +2704,20 @@ async function refreshRun({ jumpToLatest = false, forceReloadStep = false } = {}
   try {
     const prevSteps = state.run?.steps || [];
     state.run = await api(runQuery("/api/run"));
+    if (!state.run.runs?.length && state.run.has_planning) {
+      byId("run-name").textContent = "Planning Observatory";
+      for (const tid of ["tab-hidden", "tab-flow", "tab-explore", "tab-attention", "tab-training", "tab-compare"]) {
+        const el = byId(tid);
+        if (el) el.hidden = true;
+      }
+      byId("step-select").closest(".field-inline").hidden = true;
+      byId("btn-report").hidden = true;
+      byId("btn-refresh").hidden = true;
+      const livePill = byId("auto-poll")?.closest(".live-pill");
+      if (livePill) livePill.hidden = true;
+      setMode("planning");
+      return;
+    }
     state.activeRunId = state.run.run_id || state.activeRunId;
     state.evolution = await api(runQuery("/api/evolution"));
     const allRuns = state.run.runs || [];
@@ -2918,6 +2940,7 @@ byId("tab-flow").addEventListener("click", () => setMode("flow"));
 byId("tab-explore").addEventListener("click", () => setMode("explore"));
 byId("tab-attention").addEventListener("click", () => setMode("attention"));
 byId("tab-training").addEventListener("click", () => setMode("training"));
+byId("tab-planning").addEventListener("click", () => setMode("planning"));
 byId("tab-compare").addEventListener("click", () => setMode("compare"));
 
 // Attention workspace controls
@@ -3185,6 +3208,10 @@ for (const [id, key, parse] of [
 
 // Keyboard shortcuts: Left/Right arrows scrub depth in Explore
 window.addEventListener("keydown", (e) => {
+  if (state.mode === "planning") {
+    planningCtrl.handleKey(e);
+    return;
+  }
   if (state.mode !== "explore") return;
   if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
   if (state.traj.active && (e.key === " " || e.key === "," || e.key === ".")) {
@@ -3214,6 +3241,7 @@ window.addEventListener("resize", () => {
   if (state.mode === "training") renderTrainingView();
   if (state.mode === "compare") renderCompareCharts();
   if (state.mode === "attention" && state.attention.data) drawAttentionPayload();
+  if (state.mode === "planning") planningCtrl.resize();
   if (state.mode === "explore" && viewer) viewer.resize();
 });
 

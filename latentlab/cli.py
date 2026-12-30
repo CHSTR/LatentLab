@@ -66,6 +66,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--open", action="store_true", help="Open the browser automatically.")
+    p_serve.add_argument(
+        "--planning-dir",
+        dest="planning_dir",
+        nargs="+",
+        default=None,
+        help="One or more planning_runs directories (supports 'Label=path' or plain path) for the Planning Observatory tab.",
+    )
     _add_alignment_args(p_serve)
 
     p_demo = sub.add_parser(
@@ -177,12 +184,31 @@ def main(argv: list[str] | None = None) -> int:
                 open_browser=args.open,
                 group_col=args.group_col,
                 state_col=args.state_col,
+                planning_dir=args.planning_dir,
             )
             return 0
 
         if args.run is None:
-            print("error: provide --run <dir> or --runs <label=dir ...>", file=sys.stderr)
-            return 1
+            if args.planning_dir is not None:
+                serve(
+                    title=args.title,
+                    host=args.host,
+                    port=args.port,
+                    open_browser=args.open,
+                    planning_dir=args.planning_dir,
+                )
+                return 0
+            try:
+                serve(
+                    title=args.title,
+                    host=args.host,
+                    port=args.port,
+                    open_browser=args.open,
+                )
+                return 0
+            except ValueError:
+                print("error: provide --run <dir>, --runs <label=dir ...>, or --planning-dir <dir ...>", file=sys.stderr)
+                return 1
         run_path = Path(args.run).expanduser()
         if not (run_path / "run.json").exists():
             print(f"error: no run.json found in {run_path}", file=sys.stderr)
@@ -210,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
                 open_browser=args.open,
                 group_col=args.group_col,
                 state_col=args.state_col,
+                planning_dir=args.planning_dir,
             )
             return 0
 
@@ -222,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
             open_browser=args.open,
             group_col=args.group_col,
             state_col=args.state_col,
+            planning_dir=args.planning_dir,
         )
         return 0
 
