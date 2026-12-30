@@ -1,8 +1,10 @@
 # latentlab
 
-**Universal representation observatory for deep learning encoders — offline and during training.**
+**Universal representation observatory for deep learning encoders and latent world-model planners — offline, during training, and in the browser.**
 
-`latentlab` plugs into **any PyTorch `nn.Module` encoder** (ViTs, CNNs, Transformers, MLPs, JEPA, CLIP, SimCLR, custom encoders) or any raw NumPy/JAX activation arrays, and helps answer a concrete research question:
+[![Live Demo — Planning Observatory](https://img.shields.io/badge/Live%20Demo-Planning%20Observatory-60a5fa?style=flat-square&logo=github)](https://chstr.github.io/LatentLab/)
+
+`latentlab` plugs into **any PyTorch `nn.Module` encoder** (ViTs, CNNs, Transformers, MLPs, JEPA, CLIP, SimCLR, custom encoders) or any raw NumPy/JAX activation arrays, and also ships an interactive **Planning Observatory** for frozen latent world-model planners (**Guarded Flow+V**, **Flow solo**, **INTACT**, and **CEM**). It helps answer a concrete research question:
 
 > **Is something happening inside the encoder that the final projection (`Z`) hides?**
 
@@ -18,6 +20,11 @@
 - **Held-out cross-run alignment** — `procrustes_retrieval`: fit one rotation on a subset of samples (episode-grouped when an `episode` column exists) and measure top-1/top-10/MRR retrieval of the *unseen* partner, with chance level, a permuted-pairs null, a ridge-vs-rotation **isometry gap**, and retrieval error measured in ground-truth state space. Available per layer in `compare_runs`, in the Compare pair inspector and as a report section.
 - **Procrustes-aligned depth scrubbing** — orthogonally aligns 2D/3D projections across layers so you can scrub from input to output smoothly, colored by per-sample hidden error, kNN neighborhood distortion vs `Z`, **true high-D embedding norm**, or any metadata column.
 - **Live training evolution (`step × depth`)** — log snapshots from a fixed canary batch inside your training loop without disturbing gradients or `model.training`, and inspect `step × depth` heatmaps live while training runs.
+- **Interactive Attention workspace (`Attention` tab)** — inspect per-head CLS attention maps overlaid on sample images, prefix/sink mass, head redundancy, and object mask enrichment via `/api/attention`.
+- **Multi-bundle Planning Observatory (`Planning` tab & GitHub Pages)** — visualize and compare frozen latent world-model planners (**Guarded Flow+V**, **Flow solo**, **INTACT Direct / Guarded A**, and **CEM 300×30**, plus legacy v1 `Adaptive Sys1/2` bundles) side-by-side across shared environments (e.g. `LeWM + SADL` vs `LeWM + SADL + SlowSVReg`):
+  - Real + imagined **ghost overlay** (`tint`, `blend`, `diff` modes + opacity slider) and side-by-side **A vs B** timeline comparison.
+  - **2D / 3D PCA Latent Viewer** (Three.js) with bounds locked to the shared task cloud (`p1..p99` of `bg_3d`), adjustable background-point opacity, dynamic legend, clickable imagined branches with `← →` stepper and fixed `Sin img` placeholder, and a distinct purple line for `FlowPrior` mode `#0` when overridden.
+  - Collapsible **192-D latent heatmaps** (`z_real`, `ẑ_imag`, `|ẑ - z|`) and collapsible **diagnostic curves** (`Value V(z, z_g)`, latent drift `||ẑ - z_real||`, `ΔJ vs δ` / cumulative WM calls), plus one-click server-side **animated GIF export** (local mode).
 
 ## Quick start
 
@@ -129,7 +136,25 @@ store.log_step(0, {"block_1": arr1, "block_4": arr4, "Z": arr_z})
 serve(store)
 ```
 
-## Unreleased: token-level diagnostics
+### Planning Observatory (local & GitHub Pages)
+
+- **Online demo (no setup required):** [chstr.github.io/LatentLab](https://chstr.github.io/LatentLab/) (served from the `gh-pages` branch with curated **PushT**, **TwoRoom**, and **Cube 3D** episodes for both `LeWM + SADL` and `LeWM + SADL + SlowSVReg`). Server-side GIF export is hidden in static mode.
+- **Local multi-bundle server** (supports one or more `planning_runs` directories with optional `Label=path` syntax, auto-discovery of `planning_runs` and `work_*/planning_runs`, or `FVP_PLANNING_DIR`):
+
+```bash
+# Auto-discover planning_runs and work_*/planning_runs:
+python3 -m latentlab serve --open
+
+# Or mount specific bundles explicitly under one Environment selector:
+python3 -m latentlab serve --open \
+  --planning-dir \
+    "LeWM + SADL=/path/to/planning_runs" \
+    "LeWM + SADL + SlowSVReg=/path/to/work_slow_svreg/planning_runs"
+```
+
+Compatible with `flow-value-planner` v2 bundles generated via `fvp export` (and backwards-compatible with legacy v1 bundles). Can also be combined with `--run` or `--runs` to inspect encoder diagnostics and planning in the same session.
+
+## Token-level & Attention diagnostics
 
 - **Spatial probes**: `LatentProbe(capture_token_layers="auto")` or `store.log_step(tokens=...)` stores PCA-reduced patch tokens per layer (ViT `[N,T,D]` with CLS/register prefix, or CNN `[N,C,H,W]`). The report compares `pooled` vs `patch_mean` vs a `grid` readout with paired episode-bootstrap CIs, per layer, and flags `spatial_not_pooled` (information present in patches but lost by the readout).
 - **Pixel positive control**: the same grouped probe on 32×32 thumbnails of the canary; flags `not_extracted` and `no_signal_anywhere`.
@@ -156,5 +181,5 @@ serve(store)
 
 ```bash
 python3 -m pip install -e .
-pytest -v
+python3 -m pytest -v
 ```
