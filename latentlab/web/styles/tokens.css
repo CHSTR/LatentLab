@@ -1,0 +1,166 @@
+/* LatentLab v1.0 Design Tokens — Dark Observatory & Paper Light Themes
+ * Strict semantic color grammar (Okabe-Ito inspired, colorblind-safe):
+ *   --c-real   : Real / Ground-truth trajectory & encoder baseline (Cool Cyan/Blue)
+ *   --c-imag   : Imagined / Predicted rollout & ghost (Warm Amber)
+ *   --c-goal   : Goal / Target marker (Gold)
+ *   --c-mode0  : Prior / Baseline mode #0 (Violet)
+ *   --c-run-a  : Run A categorical comparison (Royal Blue)
+ *   --c-run-b  : Run B categorical comparison (Rose/Magenta)
+ *   --c-run-c  : Run C categorical comparison (Teal)
+ *   --c-run-d  : Run D categorical comparison (Orange)
+ *   --c-alert  : Failure / Collapse / Divergence ONLY (Crimson)
+ *   --c-ok     : Healthy / Success (Emerald)
+ */
+
+:root {
+  color-scheme: dark;
+  --bg: #0a0f1a;
+  --bg-subtle: #0e1525;
+  --surface: #11192b;
+  --surface-2: #172238;
+  --surface-hover: #1d2a44;
+  --surface-glass: rgba(17, 25, 43, 0.9);
+  --canvas-bg: #0c1220;
+  --border: rgba(148, 163, 184, 0.13);
+  --border-strong: rgba(148, 163, 184, 0.24);
+
+  --text: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --muted: #8b9bb4;
+  --grid-line: rgba(148, 163, 184, 0.12);
+
+  /* Semantic palette */
+  --accent: #38bdf8;
+  --c-real: #38bdf8;
+  --c-imag: #f59e0b;
+  --c-goal: #eab308;
+  --c-mode0: #a78bfa;
+  --c-run-a: #60a5fa;
+  --c-run-b: #f472b6;
+  --c-run-c: #2dd4bf;
+  --c-run-d: #fb923c;
+  --c-alert: #f43f5e;
+  --c-ok: #34d399;
+  --c-warn: #f59e0b;
+
+  /* Attribution 4-axis semantic colors */
+  --ax-encoder: #a78bfa;
+  --ax-predictor: #f59e0b;
+  --ax-value: #f43f5e;
+  --ax-sampling: #38bdf8;
+
+  /* Legacy aliases for flow.js / attention.js compatibility */
+  --gold: #f5c451;
+  --warn: #f59e0b;
+  --alert: #f43f5e;
+  --ok: #34d399;
+
+  --radius: 10px;
+  --radius-sm: 7px;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
+  --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.22);
+
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+}
+
+/* Paper Light Theme — crisp white backgrounds & high-contrast axes ready for LaTeX figures */
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f8fb;
+  --bg-subtle: #eef2f7;
+  --surface: #ffffff;
+  --surface-2: #f1f5f9;
+  --surface-hover: #e2e8f0;
+  --surface-glass: rgba(255, 255, 255, 0.94);
+  --canvas-bg: #ffffff;
+  --border: rgba(15, 23, 42, 0.11);
+  --border-strong: rgba(15, 23, 42, 0.22);
+
+  --text: #0f172a;
+  --text-secondary: #334155;
+  --muted: #64748b;
+  --grid-line: rgba(15, 23, 42, 0.09);
+
+  --accent: #0284c7;
+  --c-real: #0284c7;
+  --c-imag: #d97706;
+  --c-goal: #ca8a04;
+  --c-mode0: #7c3aed;
+  --c-run-a: #2563eb;
+  --c-run-b: #db2777;
+  --c-run-c: #0d9488;
+  --c-run-d: #ea580c;
+  --c-alert: #e11d48;
+  --c-ok: #059669;
+  --c-warn: #d97706;
+
+  --ax-encoder: #7c3aed;
+  --ax-predictor: #d97706;
+  --ax-value: #e11d48;
+  --ax-sampling: #0284c7;
+
+  --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono,
+.num,
+td.num,
+th.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.eyebrow {
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text);
+}

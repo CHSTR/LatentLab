@@ -254,3 +254,159 @@ def test_probe_captures_pre_bn_std_inside_container_and_vector_metadata(tmp_path
     assert "Resultados primero" in rep["markdown"]
 
 
+def test_concurrent_log_step_and_set_masks_do_not_lose_updates(tmp_path, monkeypatch):
+    import threading
+
+    import latentlab.store as store_mod
+
+    rng = np.random.default_rng(11)
+    n = 24
+    store = RunStore(tmp_path / "interleaved", name="interleaved")
+    store.set_samples(n, metadata={"episode": [i % 2 for i in range(n)]})
+    mask = rng.uniform(0.0, 1.0, size=(n, 8, 8)).astype(np.float32)
+    activations = {"block": rng.normal(size=(n, 8)).astype(np.float32)}
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_geom = store_mod.layer_geometry
+    calls = {"count": 0}
+    calls_lock = threading.Lock()
+
+    def slow_geom(*args, **kwargs):
+        with calls_lock:
+            first = calls["count"] == 0
+            calls["count"] += 1
+        if first:
+            entered.set()
+            assert release.wait(timeout=10)
+        return real_geom(*args, **kwargs)
+
+    monkeypatch.setattr(store_mod, "layer_geometry", slow_geom)
+
+    errors: list[BaseException] = []
+
+    def run_step() -> None:
+        try:
+            store.log_step(0, activations)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_step)
+    thread.start()
+    assert entered.wait(timeout=10)
+    # Interleave set_masks while log_step is still computing metrics
+    store.set_masks({"agent": mask})
+    release.set()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    assert not errors
+
+    meta = store.read_meta()
+    assert meta["steps"] == [0]
+    assert meta["masks"] == ["agent"]
+    assert set(store.load_masks()) == {"agent"}
+
+
+def test_concurrent_log_step_threads_preserve_all_steps(tmp_path, monkeypatch):
+    import threading
+
+    import latentlab.store as store_mod
+
+    rng = np.random.default_rng(13)
+    n = 24
+    store = RunStore(tmp_path / "two_writers", name="two_writers")
+    store.set_samples(n)
+
+    barrier = threading.Barrier(2)
+    real_geom = store_mod.layer_geometry
+    tls = threading.local()
+
+    def synced_geom(*args, **kwargs):
+        if not getattr(tls, "synced", False):
+            tls.synced = True
+            barrier.wait(timeout=10)
+        return real_geom(*args, **kwargs)
+
+    monkeypatch.setattr(store_mod, "layer_geometry", synced_geom)
+
+    errors: list[BaseException] = []
+
+    def run_step(step: int) -> None:
+        try:
+            store.log_step(
+                step,
+                {"layer": rng.normal(size=(n, 8)).astype(np.float32)},
+                scalars={"loss": float(step)},
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_step, args=(s,)) for s in (0, 5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+        assert not t.is_alive()
+    assert not errors
+
+    meta = store.read_meta()
+    assert meta["steps"] == [0, 5]
+    assert store.training_evolution()["steps"] == [0, 5]
+
+
+def test_set_samples_writes_thumbnails_without_tmp_leftovers(tmp_path):
+    rng = np.random.default_rng(3)
+    store = RunStore(tmp_path / "thumbs", name="thumbs")
+    n = 5
+    images = rng.integers(0, 255, size=(n, 20, 20, 3), dtype=np.uint8)
+    store.set_samples(n, images=images)
+
+    files = sorted(p.name for p in store.thumbs_dir.iterdir())
+    assert files == [f"{idx:06d}.jpg" for idx in range(n)]
+    assert not any(".tmp" in name for name in files)
+    thumbs = store.load_thumbnails()
+    assert thumbs is not None
+    assert thumbs.shape[0] == n
+
+
+def test_training_evolution_skips_missing_and_corrupt_summaries(tmp_path):
+    rng = np.random.default_rng(17)
+    n = 24
+    store = RunStore(tmp_path / "evolution", name="evolution")
+    store.set_samples(n)
+    for step in (0, 2, 4):
+        store.log_step(
+            step,
+            {"layer": rng.normal(size=(n, 8)).astype(np.float32)},
+            scalars={"loss": 1.0 - step / 10.0},
+        )
+
+    (store._step_dir(2) / "summary.json").unlink()
+    (store._step_dir(4) / "summary.json").write_text("{not valid json", encoding="utf-8")
+
+    evo = store.training_evolution()
+    assert evo["steps"] == [0]
+    assert evo["skipped_steps"] == [2, 4]
+    assert len(evo["metrics"]["effective_rank"]) == 1
+    assert evo["scalars"]["loss"] == [pytest.approx(1.0)]
+
+    # With no valid summaries left, return the empty structure plus skipped steps
+    (store._step_dir(0) / "summary.json").unlink()
+    evo_empty = store.training_evolution()
+    assert evo_empty["steps"] == []
+    assert evo_empty["layers"] == []
+    assert evo_empty["metrics"] == {}
+    assert evo_empty["scalars"] == {}
+    assert evo_empty["skipped_steps"] == [0, 2, 4]
+
+
+def test_log_step_without_prior_set_samples_persists_num_samples(tmp_path):
+    rng = np.random.default_rng(29)
+    n = 16
+    store = RunStore(tmp_path / "no_set_samples", name="no_set_samples")
+    store.log_step(0, {"layer": rng.normal(size=(n, 6)).astype(np.float32)})
+    meta = store.read_meta()
+    assert meta["num_samples"] == n
+    assert meta["steps"] == [0]
+
+

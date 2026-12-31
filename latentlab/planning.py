@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Sequence
 
 import numpy as np
@@ -122,6 +124,8 @@ class PlanningStore:
         self.index_path = self.root / "index.json"
         if not self.index_path.exists():
             raise FileNotFoundError(f"No planning index.json found in {self.root}")
+        self._obs_lock = threading.RLock()
+        self._obs_bank_cache: dict[str, dict[str, Any]] = {}
 
     def catalog(self) -> dict[str, Any]:
         return json.loads(self.index_path.read_text(encoding="utf-8"))
@@ -168,12 +172,130 @@ class PlanningStore:
     def _load_img(self, task: str, filename: str) -> np.ndarray:
         return np.asarray(Image.open(self.frame_path(task, filename)).convert("RGB"))
 
+    def _observation_bank(self, task: str) -> dict[str, Any]:
+        """Lazily build (and cache) the real-frame observation bank for one task."""
+        with self._obs_lock:
+            cached = self._obs_bank_cache.get(task)
+            if cached is not None:
+                return cached
+            t = _check_segment(task, "task")
+            ep_dir = self.root / t / "episodes"
+            frames_dir = (self.root / t / "frames").resolve()
+            seen: set[str] = set()
+            coords_list: list[list[float]] = []
+            meta_list: list[dict[str, Any]] = []
+            paths = sorted(ep_dir.glob("*.json")) if ep_dir.exists() else []
+            for ep_path in paths:
+                try:
+                    ep = json.loads(ep_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(ep, dict):
+                    continue
+                try:
+                    ep_idx = int(ep.get("ep_idx", ep.get("episode_id", 0)))
+                except (TypeError, ValueError):
+                    ep_idx = 0
+                bench = str(ep.get("bench", ep.get("benchmark", "")) or "")
+                planner = str(ep.get("planner", "") or "")
+                for f in ep.get("frames") or []:
+                    if not isinstance(f, dict):
+                        continue
+                    coord = f.get("z_real_pca")
+                    if coord is None:
+                        coord = f.get("z_3d")
+                    img = f.get("img_real")
+                    if img is None:
+                        img = f.get("real_img")
+                    if coord is None or not img:
+                        continue
+                    try:
+                        arr = np.asarray(coord, dtype=np.float32).ravel()
+                    except (TypeError, ValueError):
+                        continue
+                    if arr.shape[0] != 3 or not np.all(np.isfinite(arr)):
+                        continue
+                    img_name = str(img)
+                    if img_name in seen:
+                        continue
+                    try:
+                        img_path = (frames_dir / _check_segment(img_name, "filename")).resolve()
+                    except ValueError:
+                        continue
+                    if img_path.parent != frames_dir or not img_path.exists():
+                        continue
+                    seen.add(img_name)
+                    coords_list.append([float(arr[0]), float(arr[1]), float(arr[2])])
+                    meta_list.append(
+                        {
+                            "img": img_name,
+                            "ep_idx": ep_idx,
+                            "bench": bench,
+                            "planner": planner,
+                            "t": int(f.get("t", 0) or 0),
+                        }
+                    )
+            if coords_list:
+                coords = np.asarray(coords_list, dtype=np.float32)
+                if coords.shape[0] >= 2:
+                    centered = coords - coords.mean(axis=0, keepdims=True)
+                    scale = float(np.sqrt(np.mean(np.sum(centered * centered, axis=1))))
+                else:
+                    scale = 0.0
+            else:
+                coords = np.zeros((0, 3), dtype=np.float32)
+                scale = 1.0
+            bank = {"coords": coords, "scale": scale, "meta": meta_list}
+            self._obs_bank_cache[task] = bank
+            return bank
+
+    def retrieve_trajectory_steps(
+        self, task: str, pts_3d: Sequence[Sequence[float]]
+    ) -> list[dict[str, Any]]:
+        """Nearest real observed frame for each 3D PCA step point of a trajectory."""
+        bank = self._observation_bank(task)
+        coords = bank["coords"]
+        meta = bank["meta"]
+        if coords.shape[0] == 0:
+            return []
+        pts: list[np.ndarray] = []
+        for p in list(pts_3d)[:64]:
+            try:
+                arr = np.asarray(p, dtype=np.float32).ravel()
+            except (TypeError, ValueError):
+                continue
+            if arr.shape[0] == 2:
+                arr = np.concatenate([arr, np.zeros(1, dtype=np.float32)])
+            if arr.shape[0] != 3 or not np.all(np.isfinite(arr)):
+                continue
+            pts.append(arr)
+        if not pts:
+            return []
+        denom_scale = max(float(bank["scale"]), 1e-6)
+        steps: list[dict[str, Any]] = []
+        for i, arr in enumerate(pts):
+            dists = np.linalg.norm(coords - arr[None, :], axis=1)
+            j = int(np.argmin(dists))
+            dist = float(dists[j])
+            sim = float(1.0 / (1.0 + dist / denom_scale))
+            m = meta[j]
+            steps.append(
+                {
+                    "step": i,
+                    "img": m["img"],
+                    "dist": round(dist, 4),
+                    "sim": round(sim, 3),
+                    "ep_idx": m["ep_idx"],
+                    "t": m["t"],
+                    "bench": m["bench"],
+                }
+            )
+        return steps
+
     def export_gif(self, options: dict[str, Any]) -> tuple[bytes, str]:
         """Render a customized animated GIF for single or A-vs-B planner comparison."""
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
 
         task = _check_segment(str(options.get("task", "pusht")), "task")
         bench = _check_segment(str(options.get("bench", "")), "bench")
@@ -371,114 +493,120 @@ class PlanningStore:
         dpi = 92
         for fa, fb in timeline:
             if ep_b is not None:
-                fig = plt.figure(figsize=(13.2, 6.9 if show_charts else 4.3), dpi=dpi, facecolor=bg_dark)
-                nrows = 2 if show_charts else 1
-                gs = fig.add_gridspec(nrows, 3, height_ratios=[1.25, 0.85] if show_charts else [1.0], wspace=0.18, hspace=0.30, left=0.03, right=0.98, top=0.90, bottom=0.08)
-                draw_env_ax(fig.add_subplot(gs[0, 0]), ep_a, fa, "#3b82f6")
-                draw_env_ax(fig.add_subplot(gs[0, 1]), ep_b, fb, "#10b981")
-                ax_p = fig.add_subplot(gs[0, 2], projection="3d" if pca_dims == 3 else None)
-                plot_pca_ax(ax_p, fa, fb)
-                if show_charts:
-                    ax_v = fig.add_subplot(gs[1, 0])
-                    ax_v.set_facecolor(panel_bg)
-                    ta = [f["t"] for f in ep_a["frames"] if f["t"] <= fa["t"]]
-                    va = [f["v_real"] for f in ep_a["frames"] if f["t"] <= fa["t"]]
-                    tb = [f["t"] for f in ep_b["frames"] if f["t"] <= fb["t"]]
-                    vb = [f["v_real"] for f in ep_b["frames"] if f["t"] <= fb["t"]]
-                    ax_v.plot(ta, va, color="#60a5fa", lw=2.0, label=ep_a["summary"]["planner"])
-                    ax_v.plot(tb, vb, color="#34d399", lw=2.0, label=ep_b["summary"]["planner"])
-                    ax_v.set_title("Value V(z_real, z_g)", color=fg, fontsize=8.5, fontweight="bold")
-                    ax_v.tick_params(colors=muted, labelsize=7); ax_v.grid(True, color="#1e293b", lw=0.6)
-                    leg = ax_v.legend(loc="best", fontsize=6.5, facecolor=bg_dark, edgecolor="#334155")
-                    for txt in leg.get_texts(): txt.set_color(fg)
-
-                    ax_r = fig.add_subplot(gs[1, 1])
-                    ax_r.set_facecolor(panel_bg)
-                    da = [f["drift_l2"] for f in ep_a["frames"] if f["t"] <= fa["t"]]
-                    db = [f["drift_l2"] for f in ep_b["frames"] if f["t"] <= fb["t"]]
-                    ax_r.plot(ta, da, color="#60a5fa", lw=1.9, label=f"{ep_a['summary']['planner']} brecha")
-                    ax_r.plot(tb, db, color="#34d399", lw=1.9, label=f"{ep_b['summary']['planner']} brecha")
-                    if tau is not None and tau > 0:
-                        ax_r.axhline(tau, color="#f43f5e", ls="--", lw=1.1, label=f"τ={tau:.2f}")
-                    ax_r.set_title("Brecha latente ||ẑ - z_real||", color=fg, fontsize=8.5, fontweight="bold")
-                    ax_r.tick_params(colors=muted, labelsize=7); ax_r.grid(True, color="#1e293b", lw=0.6)
-                    leg = ax_r.legend(loc="best", fontsize=6.5, facecolor=bg_dark, edgecolor="#334155")
-                    for txt in leg.get_texts(): txt.set_color(fg)
-
-                    ax_c = fig.add_subplot(gs[1, 2])
-                    ax_c.set_facecolor(panel_bg)
-                    labels = [ep_a["summary"]["planner"], ep_b["summary"]["planner"]]
-                    vals = [max(fa["cum_wm_calls"], 1), max(fb["cum_wm_calls"], 1)]
-                    bars = ax_c.bar(labels, vals, color=["#60a5fa", "#34d399"], edgecolor="#e2e8f0", lw=0.6)
-                    ax_c.set_yscale("log")
-                    for bar, v in zip(bars, [fa["cum_wm_calls"], fb["cum_wm_calls"]]):
-                        ax_c.text(bar.get_x() + bar.get_width() / 2, bar.get_height() * 1.12, f"{v:,}", ha="center", color=fg, fontsize=7.5, fontweight="bold")
-                    ax_c.set_title("Llamadas WM acumuladas (log)", color=fg, fontsize=8.5, fontweight="bold")
-                    ax_c.tick_params(colors=muted, labelsize=7.5); ax_c.grid(axis="y", color="#1e293b", lw=0.6)
-                fig.suptitle(f"{task.upper()} ({bench}, ep {ep_idx})  —  {ep_a['summary']['label']}  vs  {ep_b['summary']['label']}", color=fg, fontsize=11, fontweight="bold", y=0.965)
+                figsize = (13.2, 6.9 if show_charts else 4.3)
             else:
-                cols = 2 + (1 if show_latent_map else 0)
-                rows = 2 if show_charts else 1
-                fig = plt.figure(figsize=(12.8 if show_latent_map else 9.2, 6.9 if show_charts else 4.3), dpi=dpi, facecolor=bg_dark)
-                gs = fig.add_gridspec(rows, cols, height_ratios=[1.25, 0.85] if show_charts else [1.0], wspace=0.20, hspace=0.32, left=0.04, right=0.97, top=0.90, bottom=0.08)
-                draw_env_ax(fig.add_subplot(gs[0, 0]), ep_a, fa, "#3b82f6")
-                ax_p = fig.add_subplot(gs[0, 1], projection="3d" if pca_dims == 3 else None)
-                plot_pca_ax(ax_p, fa, None)
-                if show_latent_map:
-                    gs_l = gs[0, 2].subgridspec(3, 1, hspace=0.48)
-                    zr = np.asarray(fa["z_real_192"], dtype=np.float32).reshape(mat_rows, mat_cols)
-                    zi = np.asarray(fa["z_imag_192"], dtype=np.float32).reshape(mat_rows, mat_cols)
-                    for idx_m, (mat, cmap, vm0, vm1, ttl) in enumerate([
-                        (zr, "RdBu_r", -z_scale, z_scale, f"z_real ({mat_rows}×{mat_cols})"),
-                        (zi, "RdBu_r", -z_scale, z_scale, f"ẑ_imag (cos={fa['latent_cos']:.2f})"),
-                        (np.abs(zi - zr), "inferno", 0.0, d_scale, f"|ẑ - z| (L2={fa['drift_l2']:.2f})"),
-                    ]):
-                        ax_m = fig.add_subplot(gs_l[idx_m, 0])
-                        ax_m.imshow(mat, cmap=cmap, vmin=vm0, vmax=vm1, aspect="auto")
-                        ax_m.set_xticks([]); ax_m.set_yticks([])
-                        ax_m.set_title(ttl, color=fg, fontsize=7.6, fontweight="bold")
-                if show_charts:
-                    ta = [f["t"] for f in ep_a["frames"] if f["t"] <= fa["t"]]
-                    ax_v = fig.add_subplot(gs[1, 0])
-                    ax_v.set_facecolor(panel_bg)
-                    ax_v.plot(ta, [f["v_real"] for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#60a5fa", lw=2.0, label="V(z_real)")
-                    ax_v.plot(ta, [f["v_imag"] for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#f97316", ls="--", lw=1.8, label="V(ẑ_imag)")
-                    ax_v.set_title("Value V(z, z_g)", color=fg, fontsize=8.5, fontweight="bold")
-                    ax_v.tick_params(colors=muted, labelsize=7); ax_v.grid(True, color="#1e293b", lw=0.6)
-                    leg = ax_v.legend(loc="best", fontsize=6.5, facecolor=bg_dark, edgecolor="#334155")
-                    for txt in leg.get_texts(): txt.set_color(fg)
+                figsize = (12.8 if show_latent_map else 9.2, 6.9 if show_charts else 4.3)
+            fig = Figure(figsize=figsize, dpi=dpi, facecolor=bg_dark)
+            canvas = FigureCanvasAgg(fig)
+            try:
+                if ep_b is not None:
+                    nrows = 2 if show_charts else 1
+                    gs = fig.add_gridspec(nrows, 3, height_ratios=[1.25, 0.85] if show_charts else [1.0], wspace=0.18, hspace=0.30, left=0.03, right=0.98, top=0.90, bottom=0.08)
+                    draw_env_ax(fig.add_subplot(gs[0, 0]), ep_a, fa, "#3b82f6")
+                    draw_env_ax(fig.add_subplot(gs[0, 1]), ep_b, fb, "#10b981")
+                    ax_p = fig.add_subplot(gs[0, 2], projection="3d" if pca_dims == 3 else None)
+                    plot_pca_ax(ax_p, fa, fb)
+                    if show_charts:
+                        ax_v = fig.add_subplot(gs[1, 0])
+                        ax_v.set_facecolor(panel_bg)
+                        ta = [f["t"] for f in ep_a["frames"] if f["t"] <= fa["t"]]
+                        va = [f["v_real"] for f in ep_a["frames"] if f["t"] <= fa["t"]]
+                        tb = [f["t"] for f in ep_b["frames"] if f["t"] <= fb["t"]]
+                        vb = [f["v_real"] for f in ep_b["frames"] if f["t"] <= fb["t"]]
+                        ax_v.plot(ta, va, color="#60a5fa", lw=2.0, label=ep_a["summary"]["planner"])
+                        ax_v.plot(tb, vb, color="#34d399", lw=2.0, label=ep_b["summary"]["planner"])
+                        ax_v.set_title("Value V(z_real, z_g)", color=fg, fontsize=8.5, fontweight="bold")
+                        ax_v.tick_params(colors=muted, labelsize=7); ax_v.grid(True, color="#1e293b", lw=0.6)
+                        leg = ax_v.legend(loc="best", fontsize=6.5, facecolor=bg_dark, edgecolor="#334155")
+                        for txt in leg.get_texts(): txt.set_color(fg)
 
-                    ax_r = fig.add_subplot(gs[1, 1:])
-                    ax_r.set_facecolor(panel_bg)
-                    if is_v2:
-                        ax_r.plot(ta, [f["drift_l2"] for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#e2e8f0", lw=1.8, label="Brecha real ||ẑ - z||")
-                        if guard_margin > 0:
-                            replan_pts = [f for f in ep_a["frames"] if f["t"] <= fa["t"] and f["is_replan"]]
-                            if replan_pts:
-                                ax_r.plot(
-                                    [f["t"] for f in replan_pts],
-                                    [float(f.get("delta_j", 0.0)) for f in replan_pts],
-                                    color="#f43f5e", lw=2.0, marker="o", ms=3.5, label="Ganancia Value ΔJ",
-                                )
-                            ax_r.axhline(guard_margin, color="#fb7185", ls=":", lw=1.2, label=f"δ={guard_margin:.2f} (guard)")
-                            ax_r.set_title("Ganancia Guarded ΔJ vs δ y Brecha latente ||ẑ - z||", color=fg, fontsize=8.5, fontweight="bold")
+                        ax_r = fig.add_subplot(gs[1, 1])
+                        ax_r.set_facecolor(panel_bg)
+                        da = [f["drift_l2"] for f in ep_a["frames"] if f["t"] <= fa["t"]]
+                        db = [f["drift_l2"] for f in ep_b["frames"] if f["t"] <= fb["t"]]
+                        ax_r.plot(ta, da, color="#60a5fa", lw=1.9, label=f"{ep_a['summary']['planner']} brecha")
+                        ax_r.plot(tb, db, color="#34d399", lw=1.9, label=f"{ep_b['summary']['planner']} brecha")
+                        if tau is not None and tau > 0:
+                            ax_r.axhline(tau, color="#f43f5e", ls="--", lw=1.1, label=f"τ={tau:.2f}")
+                        ax_r.set_title("Brecha latente ||ẑ - z_real||", color=fg, fontsize=8.5, fontweight="bold")
+                        ax_r.tick_params(colors=muted, labelsize=7); ax_r.grid(True, color="#1e293b", lw=0.6)
+                        leg = ax_r.legend(loc="best", fontsize=6.5, facecolor=bg_dark, edgecolor="#334155")
+                        for txt in leg.get_texts(): txt.set_color(fg)
+
+                        ax_c = fig.add_subplot(gs[1, 2])
+                        ax_c.set_facecolor(panel_bg)
+                        labels = [ep_a["summary"]["planner"], ep_b["summary"]["planner"]]
+                        vals = [max(fa["cum_wm_calls"], 1), max(fb["cum_wm_calls"], 1)]
+                        bars = ax_c.bar(labels, vals, color=["#60a5fa", "#34d399"], edgecolor="#e2e8f0", lw=0.6)
+                        ax_c.set_yscale("log")
+                        for bar, v in zip(bars, [fa["cum_wm_calls"], fb["cum_wm_calls"]]):
+                            ax_c.text(bar.get_x() + bar.get_width() / 2, bar.get_height() * 1.12, f"{v:,}", ha="center", color=fg, fontsize=7.5, fontweight="bold")
+                        ax_c.set_title("Llamadas WM acumuladas (log)", color=fg, fontsize=8.5, fontweight="bold")
+                        ax_c.tick_params(colors=muted, labelsize=7.5); ax_c.grid(axis="y", color="#1e293b", lw=0.6)
+                    fig.suptitle(f"{task.upper()} ({bench}, ep {ep_idx})  —  {ep_a['summary']['label']}  vs  {ep_b['summary']['label']}", color=fg, fontsize=11, fontweight="bold", y=0.965)
+                else:
+                    cols = 2 + (1 if show_latent_map else 0)
+                    rows = 2 if show_charts else 1
+                    gs = fig.add_gridspec(rows, cols, height_ratios=[1.25, 0.85] if show_charts else [1.0], wspace=0.20, hspace=0.32, left=0.04, right=0.97, top=0.90, bottom=0.08)
+                    draw_env_ax(fig.add_subplot(gs[0, 0]), ep_a, fa, "#3b82f6")
+                    ax_p = fig.add_subplot(gs[0, 1], projection="3d" if pca_dims == 3 else None)
+                    plot_pca_ax(ax_p, fa, None)
+                    if show_latent_map:
+                        gs_l = gs[0, 2].subgridspec(3, 1, hspace=0.48)
+                        zr = np.asarray(fa["z_real_192"], dtype=np.float32).reshape(mat_rows, mat_cols)
+                        zi = np.asarray(fa["z_imag_192"], dtype=np.float32).reshape(mat_rows, mat_cols)
+                        for idx_m, (mat, cmap, vm0, vm1, ttl) in enumerate([
+                            (zr, "RdBu_r", -z_scale, z_scale, f"z_real ({mat_rows}×{mat_cols})"),
+                            (zi, "RdBu_r", -z_scale, z_scale, f"ẑ_imag (cos={fa['latent_cos']:.2f})"),
+                            (np.abs(zi - zr), "inferno", 0.0, d_scale, f"|ẑ - z| (L2={fa['drift_l2']:.2f})"),
+                        ]):
+                            ax_m = fig.add_subplot(gs_l[idx_m, 0])
+                            ax_m.imshow(mat, cmap=cmap, vmin=vm0, vmax=vm1, aspect="auto")
+                            ax_m.set_xticks([]); ax_m.set_yticks([])
+                            ax_m.set_title(ttl, color=fg, fontsize=7.6, fontweight="bold")
+                    if show_charts:
+                        ta = [f["t"] for f in ep_a["frames"] if f["t"] <= fa["t"]]
+                        ax_v = fig.add_subplot(gs[1, 0])
+                        ax_v.set_facecolor(panel_bg)
+                        ax_v.plot(ta, [f["v_real"] for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#60a5fa", lw=2.0, label="V(z_real)")
+                        ax_v.plot(ta, [f["v_imag"] for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#f97316", ls="--", lw=1.8, label="V(ẑ_imag)")
+                        ax_v.set_title("Value V(z, z_g)", color=fg, fontsize=8.5, fontweight="bold")
+                        ax_v.tick_params(colors=muted, labelsize=7); ax_v.grid(True, color="#1e293b", lw=0.6)
+                        leg = ax_v.legend(loc="best", fontsize=6.5, facecolor=bg_dark, edgecolor="#334155")
+                        for txt in leg.get_texts(): txt.set_color(fg)
+
+                        ax_r = fig.add_subplot(gs[1, 1:])
+                        ax_r.set_facecolor(panel_bg)
+                        if is_v2:
+                            ax_r.plot(ta, [f["drift_l2"] for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#e2e8f0", lw=1.8, label="Brecha real ||ẑ - z||")
+                            if guard_margin > 0:
+                                replan_pts = [f for f in ep_a["frames"] if f["t"] <= fa["t"] and f["is_replan"]]
+                                if replan_pts:
+                                    ax_r.plot(
+                                        [f["t"] for f in replan_pts],
+                                        [float(f.get("delta_j", 0.0)) for f in replan_pts],
+                                        color="#f43f5e", lw=2.0, marker="o", ms=3.5, label="Ganancia Value ΔJ",
+                                    )
+                                ax_r.axhline(guard_margin, color="#fb7185", ls=":", lw=1.2, label=f"δ={guard_margin:.2f} (guard)")
+                                ax_r.set_title("Ganancia Guarded ΔJ vs δ y Brecha latente ||ẑ - z||", color=fg, fontsize=8.5, fontweight="bold")
+                            else:
+                                ax_r.set_title("Brecha latente ||ẑ - z_real||", color=fg, fontsize=8.5, fontweight="bold")
                         else:
-                            ax_r.set_title("Brecha latente ||ẑ - z_real||", color=fg, fontsize=8.5, fontweight="bold")
-                    else:
-                        ax_r.plot(ta, [f.get("r_pred", 0.0) for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#f43f5e", lw=2.0, label=f"Riesgo ({risk_lbl})")
-                        ax_r.plot(ta, [f["drift_l2"] for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#e2e8f0", ls="--", lw=1.7, label="Brecha real ||ẑ - z||")
-                        if tau is not None:
-                            ax_r.axhline(tau, color="#fb7185", ls=":", lw=1.2, label=f"τ={tau:.2f}")
-                        ax_r.set_title("Riesgo predicho vs Brecha real (Sistema 1 → 2)", color=fg, fontsize=8.5, fontweight="bold")
-                    ax_r.tick_params(colors=muted, labelsize=7); ax_r.grid(True, color="#1e293b", lw=0.6)
-                    leg = ax_r.legend(loc="best", fontsize=6.8, facecolor=bg_dark, edgecolor="#334155")
-                    for txt in leg.get_texts(): txt.set_color(fg)
-                fig.suptitle(f"{task.upper()} ({bench}, ep {ep_idx})  —  {ep_a['summary']['label']}  |  t={fa['t']}", color=fg, fontsize=11, fontweight="bold", y=0.965)
+                            ax_r.plot(ta, [f.get("r_pred", 0.0) for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#f43f5e", lw=2.0, label=f"Riesgo ({risk_lbl})")
+                            ax_r.plot(ta, [f["drift_l2"] for f in ep_a["frames"] if f["t"] <= fa["t"]], color="#e2e8f0", ls="--", lw=1.7, label="Brecha real ||ẑ - z||")
+                            if tau is not None:
+                                ax_r.axhline(tau, color="#fb7185", ls=":", lw=1.2, label=f"τ={tau:.2f}")
+                            ax_r.set_title("Riesgo predicho vs Brecha real (Sistema 1 → 2)", color=fg, fontsize=8.5, fontweight="bold")
+                        ax_r.tick_params(colors=muted, labelsize=7); ax_r.grid(True, color="#1e293b", lw=0.6)
+                        leg = ax_r.legend(loc="best", fontsize=6.8, facecolor=bg_dark, edgecolor="#334155")
+                        for txt in leg.get_texts(): txt.set_color(fg)
+                    fig.suptitle(f"{task.upper()} ({bench}, ep {ep_idx})  —  {ep_a['summary']['label']}  |  t={fa['t']}", color=fg, fontsize=11, fontweight="bold", y=0.965)
 
-            fig.canvas.draw()
-            rgba = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
-            frames_out.append(Image.fromarray(rgba))
-            plt.close(fig)
+                canvas.draw()
+                rgba = np.asarray(canvas.buffer_rgba())[..., :3].copy()
+                frames_out.append(Image.fromarray(rgba))
+            finally:
+                fig.clear()
 
         # Hold last frame briefly
         frames_out.extend([frames_out[-1]] * 3)
@@ -589,6 +717,9 @@ class MultiPlanningStore:
             used_slugs.add(slug)
             self._mounts.append((eff_label, "" if idx == 0 else slug, store))
         self.root = self._mounts[0][2].root
+        self._lock = threading.RLock()
+        self._cache_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._cache: tuple[dict[str, Any], dict[str, tuple[PlanningStore, str, str]]] | None = None
 
     def _build_index(self) -> tuple[dict[str, Any], dict[str, tuple[PlanningStore, str, str]]]:
         task_map: dict[str, tuple[PlanningStore, str, str]] = {}
@@ -624,14 +755,35 @@ class MultiPlanningStore:
             catalog["schema"] = schema
         return catalog, task_map
 
+    def _index_signature(self) -> tuple[tuple[str, int, int], ...] | None:
+        sig: list[tuple[str, int, int]] = []
+        for _eff_label, _prefix, store in self._mounts:
+            try:
+                st = os.stat(store.index_path)
+            except OSError:
+                return None
+            sig.append((str(store.index_path), st.st_mtime_ns, st.st_size))
+        return tuple(sig)
+
+    def _get_index(self) -> tuple[dict[str, Any], dict[str, tuple[PlanningStore, str, str]]]:
+        with self._lock:
+            sig = self._index_signature()
+            if sig is not None and self._cache is not None and self._cache_sig == sig:
+                return self._cache
+            cat, task_map = self._build_index()
+            if sig is not None:
+                self._cache_sig = sig
+                self._cache = (cat, task_map)
+            return cat, task_map
+
     def _resolve(self, task: str) -> tuple[PlanningStore, str, str]:
-        _, task_map = self._build_index()
+        _, task_map = self._get_index()
         if task not in task_map:
             raise FileNotFoundError(f"Unknown planning task: {task!r}")
         return task_map[task]
 
     def catalog(self) -> dict[str, Any]:
-        cat, _ = self._build_index()
+        cat, _ = self._get_index()
         return cat
 
     def default_planner(self, task: str) -> str:
@@ -653,6 +805,12 @@ class MultiPlanningStore:
     def frame_bytes(self, task: str, filename: str) -> bytes:
         store, raw_id, _ = self._resolve(task)
         return store.frame_bytes(raw_id, filename)
+
+    def retrieve_trajectory_steps(
+        self, task: str, pts_3d: Sequence[Sequence[float]]
+    ) -> list[dict[str, Any]]:
+        store, raw_id, _ = self._resolve(task)
+        return store.retrieve_trajectory_steps(raw_id, pts_3d)
 
     def export_gif(self, options: dict[str, Any]) -> tuple[bytes, str]:
         vtask = str(options.get("task", ""))

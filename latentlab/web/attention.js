@@ -80,7 +80,7 @@ export function drawAttentionOverlay(
     const dh = ih * scale;
     ctx.drawImage(image, x0 + (side - dw) / 2, y0 + (side - dh) / 2, dw, dh);
   } else {
-    drawLabel(ctx, "Sin miniatura disponible", x0 + 12, y0 + 24, "#94a3b8", 12);
+    drawLabel(ctx, "No thumbnail available", x0 + 12, y0 + 24, "#94a3b8", 12);
   }
 
   const maxVal = map.length ? Math.max(...map.map((v) => Number(v) || 0)) : 0;
@@ -99,7 +99,7 @@ export function drawAttentionOverlay(
     }
     ctx.restore();
   } else if (maxVal <= 0) {
-    drawLabel(ctx, "Atención nula en esta fila", x0 + 12, y0 + side - 12, "#94a3b8", 12);
+    drawLabel(ctx, "Zero attention on this sample", x0 + 12, y0 + side - 12, "#94a3b8", 12);
   }
 
   ctx.strokeStyle = "rgba(148, 163, 184, 0.18)";
@@ -119,7 +119,7 @@ export function drawAttentionOverlay(
   ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
   ctx.strokeRect(x0, y0, side, side);
 
-  const headLabel = head === null || head === undefined ? "media de cabezas" : `cabeza h${head}`;
+  const headLabel = head === null || head === undefined ? "head mean" : `head h${head}`;
   const footY = h - 8;
   drawLabel(ctx, `${headLabel} · max p=${maxVal.toFixed(3)}`, x0, Math.min(footY, y0 + side + 16), "#cbd5e1", 11);
 }

@@ -826,3 +826,254 @@ def run_gradient_war_demo(
         stores[label] = st
 
     return stores
+
+
+def _render_world_frame(
+    agent_xy: np.ndarray,
+    block_xy: np.ndarray,
+    goal_xy: np.ndarray,
+    *,
+    size: int = 96,
+    imagined: bool = False,
+) -> np.ndarray:
+    """Render a crisp 2D PushT-like synthetic top-down frame [H, W, 3] uint8."""
+    img = np.zeros((size, size, 3), dtype=np.uint8)
+    img[:, :, 0] = 16
+    img[:, :, 1] = 22
+    img[:, :, 2] = 34
+    img[::16, :, :] = np.minimum(img[::16, :, :].astype(np.int16) + 10, 255).astype(np.uint8)
+    img[:, ::16, :] = np.minimum(img[:, ::16, :].astype(np.int16) + 10, 255).astype(np.uint8)
+
+    def _to_px(pt: np.ndarray) -> tuple[int, int]:
+        x = int(np.clip((float(pt[0]) * 0.4 + 0.5) * (size - 16) + 8, 6, size - 7))
+        y = int(np.clip((float(pt[1]) * 0.4 + 0.5) * (size - 16) + 8, 6, size - 7))
+        return x, y
+
+    yy, xx = np.mgrid[0:size, 0:size]
+    gx, gy = _to_px(goal_xy)
+    g_ring = np.abs(np.hypot(xx - gx, yy - gy) - 9.0) <= 1.8
+    img[g_ring] = (234, 179, 8)
+
+    bx, by = _to_px(block_xy)
+    b_box = (np.abs(xx - bx) <= 8) & (np.abs(yy - by) <= 8)
+    img[b_box] = (245, 158, 11) if imagined else (56, 189, 248)
+
+    ax, ay = _to_px(agent_xy)
+    a_dot = np.hypot(xx - ax, yy - ay) <= 5.5
+    img[a_dot] = (251, 146, 60) if imagined else (244, 244, 245)
+    return img
+
+
+def run_world_model_demo(
+    output_dir: str | Path,
+    *,
+    num_episodes: int = 8,
+    seq_len: int = 24,
+    horizon: int = 10,
+    dim: int = 32,
+    seed: int = 42,
+) -> dict[str, RunStore]:
+    """Generate a complete 2-model World-Model benchmark (Encoder taps + Dynamics + Generic Planner)."""
+    from latentlab.adapters.planners import CEMLogger, FlowLogger
+    from latentlab.experiment import open_experiment
+
+    out_root = Path(output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+
+    E, T, H, D = int(num_episodes), int(seq_len), int(horizon), int(dim)
+    agent_xy = np.zeros((E, T, 2), dtype=np.float32)
+    block_xy = np.zeros((E, T, 2), dtype=np.float32)
+    actions = rng.normal(0.0, 0.14, size=(E, T, 2)).astype(np.float32)
+    goals = rng.uniform(-0.8, 0.8, size=(E, 2)).astype(np.float32)
+    for e in range(E):
+        agent_xy[e, 0] = rng.uniform(-0.9, 0.9, size=2)
+        block_xy[e, 0] = rng.uniform(-0.6, 0.6, size=2)
+        for t in range(1, T):
+            to_goal = goals[e] - block_xy[e, t - 1]
+            act = 0.15 * to_goal + rng.normal(0.0, 0.08, size=2)
+            actions[e, t - 1] = np.clip(act, -0.35, 0.35)
+            agent_xy[e, t] = np.clip(agent_xy[e, t - 1] + actions[e, t - 1], -1.1, 1.1)
+            block_xy[e, t] = np.clip(
+                block_xy[e, t - 1] + 0.55 * actions[e, t - 1] + rng.normal(0, 0.02, size=2),
+                -1.1,
+                1.1,
+            )
+
+    state_4d = np.concatenate([agent_xy, block_xy], axis=-1)
+    flat_state = state_4d.reshape(E * T, 4)
+    flat_ep = np.repeat(np.arange(E, dtype=np.int64), T)
+    flat_t = np.tile(np.arange(T, dtype=np.int64), E)
+    nuisance = rng.normal(0.0, 1.0, size=(E * T, 4)).astype(np.float32)
+
+    flat_imgs = np.stack(
+        [
+            _render_world_frame(agent_xy[e, t], block_xy[e, t], goals[e], size=64)
+            for e in range(E)
+            for t in range(T)
+        ],
+        axis=0,
+    )
+
+    Q_state, _ = np.linalg.qr(rng.normal(size=(D, D)))
+    Q_state = Q_state.astype(np.float32)
+    W_s = Q_state[:, :4]
+    W_n = Q_state[:, 4:8]
+
+    stores: dict[str, RunStore] = {}
+    configs = [
+        ("WM-Baseline", "wm_baseline", 0.38, 0.24, 0.04, 0.45),
+        ("WM-SVReg", "wm_svreg", 0.96, 0.055, 0.34, 0.92),
+    ]
+
+    for label, slug, proj_keep, drift_rate, act_gain, val_cal in configs:
+        exp = open_experiment(out_root / slug, name=label)
+        for step_id, progress in ((0, 0.35), (100, 1.0)):
+            noise_scale = 0.25 if step_id == 0 else 0.06
+            h0 = flat_state @ W_s.T + 0.7 * (nuisance @ W_n.T) + rng.normal(0, 0.18, size=(E * T, D))
+            h1 = 1.15 * (flat_state @ W_s.T) + 0.45 * (nuisance @ W_n.T) + rng.normal(0, 0.12, size=(E * T, D))
+            h2 = 1.3 * (flat_state @ W_s.T) + 0.2 * (nuisance @ W_n.T) + rng.normal(0, 0.09, size=(E * T, D))
+            pre_proj = 1.45 * (flat_state @ W_s.T) + 0.12 * (nuisance @ W_n.T) + rng.normal(0, noise_scale, size=(E * T, D))
+            s_scaled = flat_state.copy()
+            s_scaled[:, 2:] *= proj_keep if step_id > 0 else 0.5
+            cone = (0.85 if slug == "wm_baseline" else 0.05) * np.ones((1, D), dtype=np.float32)
+            post_proj = (
+                1.4 * (s_scaled @ W_s.T)
+                + cone
+                + rng.normal(0, noise_scale + (0.14 * (1.0 - proj_keep)), size=(E * T, D))
+            )
+            exp.log_representations(
+                step=step_id,
+                taps={
+                    "vit.0": h0.astype(np.float32),
+                    "vit.1": h1.astype(np.float32),
+                    "vit.2": h2.astype(np.float32),
+                    "pre_proj": pre_proj.astype(np.float32),
+                    "post_proj": post_proj.astype(np.float32),
+                },
+                roles={"backbone": "pre_proj", "latent": "post_proj"},
+                metadata={
+                    "episode": flat_ep.tolist(),
+                    "t": flat_t.tolist(),
+                    "agent_xy": agent_xy.reshape(E * T, 2).tolist(),
+                    "block_xy": block_xy.reshape(E * T, 2).tolist(),
+                    "class_id": (flat_ep % 4).tolist(),
+                }
+                if step_id == 0
+                else None,
+                images=flat_imgs if step_id == 0 else None,
+                scalars={"loss": float(1.1 - 0.65 * progress * proj_keep)},
+                compute="eager",
+            )
+
+        z_real = (1.4 * (state_4d @ W_s.T)).astype(np.float32)
+        z_pred = np.zeros((E, T, H, D), dtype=np.float32)
+        z_cf = np.zeros((E, T, 4, H, D), dtype=np.float32)
+        for e in range(E):
+            for t in range(T):
+                cur = z_real[e, t].copy()
+                shrink = 0.90 if slug == "wm_baseline" else 0.992
+                for h_i in range(H):
+                    t_tgt = min(T - 1, t + h_i + 1)
+                    true_next = z_real[e, t_tgt]
+                    err_std = drift_rate * np.sqrt(h_i + 1)
+                    cur = shrink * (0.85 * true_next + 0.15 * cur) + rng.normal(0, err_std, size=D).astype(np.float32)
+                    z_pred[e, t, h_i] = cur
+                    for k_i in range(4):
+                        cf_dir = rng.normal(0, 1.0, size=4).astype(np.float32)
+                        cf_delta = act_gain * (h_i + 1) * 0.22 * (cf_dir @ W_s.T)
+                        z_cf[e, t, k_i, h_i] = cur + cf_delta
+        exp.log_rollouts(
+            step=100,
+            z_real=z_real,
+            z_pred=z_pred,
+            actions=actions,
+            z_counterfactual=z_cf,
+            states={"agent_xy": agent_xy, "block_xy": block_xy},
+            episode_ids=np.arange(E, dtype=np.int64),
+            task="pusht_world",
+            compute="eager",
+        )
+
+        for ep_i in range(min(4, E)):
+            goal_state = np.concatenate([goals[ep_i], goals[ep_i]]).astype(np.float32)
+            z_goal = (1.4 * (goal_state @ W_s.T)).astype(np.float32)
+            for planner_id, planner_lbl in (("cem", "CEM 300x30"), ("flow_v", "Flow + Value")):
+                is_good = (slug == "wm_svreg" and planner_id == "flow_v") or (ep_i % 2 == 0 and slug == "wm_svreg")
+                with exp.episode(
+                    task="pusht_world",
+                    episode_id=ep_i,
+                    planner=planner_id,
+                    planner_label=planner_lbl,
+                    benchmark="pusht_eval",
+                    success=bool(is_good),
+                    total_return=float(1.0 if is_good else -0.4),
+                ) as ep_rec:
+                    p_log = CEMLogger(ep_rec) if planner_id == "cem" else FlowLogger(ep_rec)
+                    for t in range(min(18, T)):
+                        zr = z_real[ep_i, t]
+                        zi = z_pred[ep_i, max(0, t - 1), 0] if t > 0 else zr
+                        obs_im = _render_world_frame(agent_xy[ep_i, t], block_xy[ep_i, t], goals[ep_i])
+                        imag_block = block_xy[ep_i, t] + rng.normal(0, 0.08 if slug == "wm_svreg" else 0.25, size=2)
+                        imag_im = _render_world_frame(agent_xy[ep_i, t], imag_block, goals[ep_i], imagined=True)
+                        val_t = float(-np.linalg.norm(zr - z_goal))
+                        if t % 3 == 0:
+                            K, Hc = 8, 5
+                            cands = np.zeros((K, Hc, D), dtype=np.float32)
+                            for k_i in range(K):
+                                step_dir = (z_goal - zr) * (0.14 if k_i == 0 else rng.uniform(-0.05, 0.16))
+                                noise_k = rng.normal(0, 0.12, size=D).astype(np.float32)
+                                for hc in range(Hc):
+                                    cands[k_i, hc] = zr + (hc + 1) * (step_dir + noise_k * 0.45)
+                            true_dists = np.linalg.norm(cands[:, -1, :] - z_goal[None, :], axis=1)
+                            noise_v = rng.normal(0, 0.08 if val_cal > 0.8 else 1.8, size=K)
+                            vals = -true_dists + noise_v
+                            chosen = int(np.argmax(vals))
+                            if planner_id == "cem":
+                                p_log.record_cem(
+                                    t,
+                                    z_real=zr,
+                                    candidates_z=cands,
+                                    costs=-vals,
+                                    chosen_idx=chosen,
+                                    elite_std=float(0.08 if is_good else 0.28),
+                                    wm_calls=300 * 5,
+                                    z_goal=z_goal,
+                                    z_imag=zi,
+                                    action=actions[ep_i, t],
+                                    value=val_t,
+                                    obs_image=obs_im,
+                                    imagined_image=imag_im,
+                                )
+                            else:
+                                p_log.record_flow(
+                                    t,
+                                    z_real=zr,
+                                    candidates_z=cands,
+                                    values=vals,
+                                    chosen_idx=chosen,
+                                    mode0_idx=0,
+                                    delta_j=float(vals[chosen] - vals[0]),
+                                    z_goal=z_goal,
+                                    z_imag=zi,
+                                    action=actions[ep_i, t],
+                                    value=val_t,
+                                    obs_image=obs_im,
+                                    imagined_image=imag_im,
+                                )
+                        else:
+                            p_log.record_step(
+                                t,
+                                z_real=zr,
+                                z_goal=z_goal,
+                                z_imag=zi,
+                                action=actions[ep_i, t],
+                                value=val_t,
+                                obs_image=obs_im,
+                                imagined_image=imag_im,
+                            )
+        exp.compute_attribution()
+        stores[label] = exp.store
+
+    return stores
+

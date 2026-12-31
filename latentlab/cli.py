@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
+import threading
+import uuid
 
 
 def _parse_labeled_run(spec: str) -> tuple[str | None, Path]:
@@ -103,6 +106,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Branched JEPA demo contrasting Balanced, Cosmetic Regularizer, and Active Gradient War regimes.",
     )
+    p_demo.add_argument(
+        "--world-model",
+        action="store_true",
+        help="Full 2-model World-Model benchmark (multi-tap Encoder + Dynamics rollouts + Generic Planner + Failure Attribution).",
+    )
     p_demo.add_argument("--serve", action="store_true", help="Launch the web UI after creating the demo.")
     p_demo.add_argument("--host", default="127.0.0.1")
     p_demo.add_argument("--port", type=int, default=8765)
@@ -155,6 +163,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_report.add_argument("--format", choices=("md", "json"), default="md")
     p_report.add_argument("--output", type=Path, default=None, help="Write report to file (stdout if omitted).")
+
+    p_analyze = sub.add_parser(
+        "analyze",
+        help="Compute and cache deferred encoder, dynamics, and planner attribution summaries.",
+    )
+    p_analyze.add_argument("--run", type=Path, default=None, help="RunStore / Experiment directory.")
+    p_analyze.add_argument("--runs", nargs="+", default=None, help="Multiple runs ('Label=path' or path).")
+    p_analyze.add_argument("--force", action="store_true", help="Recompute existing cached summaries.")
+
+    p_pack = sub.add_parser(
+        "pack",
+        help="Pack a RunStore / Experiment directory into a single portable .llab.zip archive.",
+    )
+    p_pack.add_argument("--run", type=Path, required=True, help="Source RunStore / Experiment directory.")
+    p_pack.add_argument("--output", type=Path, required=True, help="Destination .llab.zip path.")
+
+    p_export = sub.add_parser(
+        "export-site",
+        help="Export a self-contained static web observatory (ready for GitHub Pages / HF Spaces).",
+    )
+    p_export.add_argument("--run", type=Path, default=None, help="Single RunStore / Experiment directory.")
+    p_export.add_argument("--runs", nargs="+", default=None, help="Multiple runs ('Label=path' or path).")
+    p_export.add_argument(
+        "--planning-dir",
+        dest="planning_dir",
+        nargs="+",
+        default=None,
+        help="Optional planning_runs directory or labeled directories.",
+    )
+    p_export.add_argument("--title", default=None, help="Site title.")
+    p_export.add_argument("--max-episodes", type=int, default=None, help="Cap episodes exported per benchmark.")
+    p_export.add_argument("--output", type=Path, required=True, help="Destination static site directory.")
     return parser
 
 
@@ -210,6 +250,10 @@ def main(argv: list[str] | None = None) -> int:
                 print("error: provide --run <dir>, --runs <label=dir ...>, or --planning-dir <dir ...>", file=sys.stderr)
                 return 1
         run_path = Path(args.run).expanduser()
+        if run_path.is_file() and run_path.suffix == ".zip":
+            from latentlab.experiment import unpack_bundle
+
+            run_path = unpack_bundle(run_path)
         if not (run_path / "run.json").exists():
             print(f"error: no run.json found in {run_path}", file=sys.stderr)
             return 1
@@ -254,6 +298,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "demo":
+        if args.world_model:
+            from latentlab.demo import run_world_model_demo
+            from latentlab.server import serve
+
+            stores = run_world_model_demo(args.output)
+            for label, st in stores.items():
+                print(f"  {label:18s} -> {st.root}")
+            if args.serve:
+                serve(
+                    runs=stores,
+                    title="World-Model Observatory: WM-Baseline vs WM-SVReg",
+                    host=args.host,
+                    port=args.port,
+                )
+            return 0
+
         if args.grad_war:
             from latentlab.demo import run_gradient_war_demo
             from latentlab.server import serve
@@ -372,10 +432,74 @@ def main(argv: list[str] | None = None) -> int:
         text = json.dumps(report, indent=2) if args.format == "json" else report["markdown"]
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(text, encoding="utf-8")
+            tmp_out = args.output.with_name(
+                args.output.name
+                + f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+            )
+            try:
+                tmp_out.write_text(text, encoding="utf-8")
+                os.replace(tmp_out, args.output)
+            except BaseException:
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+                raise
             print(f"Report written to {args.output}")
         else:
             print(text)
+        return 0
+
+    if args.command == "analyze":
+        from latentlab.experiment import Experiment
+
+        targets: list[Path] = []
+        if args.runs:
+            for spec in args.runs:
+                _, path = _parse_labeled_run(spec)
+                targets.append(path)
+        elif args.run is not None:
+            targets.append(args.run)
+        else:
+            print("error: provide --run <dir> or --runs <dir ...>", file=sys.stderr)
+            return 1
+        for path in targets:
+            if not (path / "run.json").exists():
+                print(f"error: no run.json found in {path}", file=sys.stderr)
+                return 1
+            exp = Experiment(path)
+            res = exp.analyze(force=args.force)
+            print(f"Analyzed {path}: encoder steps={res['analyzed_steps']}, attribution={'yes' if res['attribution'] else 'no'}")
+        return 0
+
+    if args.command == "pack":
+        from latentlab.experiment import pack_bundle
+
+        out = pack_bundle(args.run, args.output)
+        print(f"Packed {args.run} -> {out} ({out.stat().st_size / 1024:.1f} KiB)")
+        return 0
+
+    if args.command == "export-site":
+        from latentlab.export_site import export_static_site
+        from latentlab.store import RunStore
+
+        named_runs = None
+        if args.runs:
+            named_runs = []
+            for spec in args.runs:
+                lbl, path = _parse_labeled_run(spec)
+                st = RunStore(path)
+                meta = st.read_meta()
+                named_runs.append((lbl or meta.get("name", path.name), st))
+        out = export_static_site(
+            args.output,
+            run_dir=args.run,
+            runs=named_runs,
+            planning_dir=args.planning_dir,
+            title=args.title,
+            max_episodes_per_bench=args.max_episodes,
+        )
+        print(f"Static observatory exported to {out}")
         return 0
 
     return 1

@@ -28,7 +28,7 @@ function parseFlatCoords(coords, rows, dims) {
 
 export function createViewer(
   canvas,
-  { onPointClick, onLassoSelect, onHover } = {}
+  { onPointClick, onLassoSelect, onHover, onCameraChange } = {}
 ) {
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -44,6 +44,7 @@ export function createViewer(
     path: new THREE.Group(),
     selection: new THREE.Group(),
     current: new THREE.Group(),
+    vectors: new THREE.Group(),
   };
   Object.values(groups).forEach((group) => scene.add(group));
 
@@ -55,6 +56,8 @@ export function createViewer(
     rawTrajectories: [],
     indexByRow: new Map(),
     bounds: { cx: 0, cy: 0, cz: 0, span: 1 },
+    sharedBounds: null,
+    displacement: null,
     colors: [],
     selection: new Set(),
     currentRow: null,
@@ -68,6 +71,7 @@ export function createViewer(
     // Temporal path overlay: ordered rows (oldest -> current), trail length, dim the rest
     path: { rows: [], trail: 15, dimOthers: true },
   };
+  let ready = false;
 
   // Round sprite for path markers (the base cloud keeps its square points)
   const dotTexture = (() => {
@@ -136,12 +140,18 @@ export function createViewer(
     };
   }
 
-  function normalizePoint(point) {
+  function resolveBounds() {
+    return state.sharedBounds
+      ? { ...state.sharedBounds }
+      : computeBounds(state.rawPoints);
+  }
+
+  function toWorld(point, dims = state.dims) {
     const b = state.bounds;
     return [
       (point[0] - b.cx) / b.span,
       (point[1] - b.cy) / b.span,
-      state.dims === 3 ? (point[2] - b.cz) / b.span : 0,
+      dims === 3 ? (point[2] - b.cz) / b.span : 0,
     ];
   }
 
@@ -163,10 +173,20 @@ export function createViewer(
       state.camera.updateProjectionMatrix();
     }
     render();
+    notifyCameraChange();
   }
 
   function render() {
     if (state.camera) renderer.render(scene, state.camera);
+  }
+
+  function notifyCameraChange() {
+    if (ready && onCameraChange) onCameraChange();
+  }
+
+  function handleControlsChange() {
+    render();
+    notifyCameraChange();
   }
 
   function applyCamera(dims) {
@@ -191,7 +211,7 @@ export function createViewer(
     state.controls.enableRotate = dims === 3;
     state.controls.enablePan = true;
     state.controls.target.set(0, 0, 0);
-    state.controls.addEventListener("change", render);
+    state.controls.addEventListener("change", handleControlsChange);
     state.controls.update();
     state.cameraDims = dims;
   }
@@ -359,11 +379,14 @@ export function createViewer(
       if (coords.length < 2) return;
       const points = coords.map((entry) =>
         new THREE.Vector3(
-          ...normalizePoint([
-            Number(entry[0]) || 0,
-            Number(entry[1]) || 0,
-            Number(entry[2]) || 0,
-          ])
+          ...toWorld(
+            [
+              Number(entry[0]) || 0,
+              Number(entry[1]) || 0,
+              Number(entry[2]) || 0,
+            ],
+            state.dims
+          )
         )
       );
       const geometry = new THREE.BufferGeometry().setFromPoints(points);
@@ -387,13 +410,148 @@ export function createViewer(
     });
   }
 
+  function coordsLength(source, dims) {
+    if (!Array.isArray(source) || !source.length) return 0;
+    if (Array.isArray(source[0])) return source.length;
+    return Math.floor(source.length / dims);
+  }
+
+  function coordsAt(source, index, dims) {
+    if (!Array.isArray(source)) return null;
+    if (source.length && Array.isArray(source[0])) {
+      const entry = source[index];
+      if (!Array.isArray(entry)) return null;
+      return [
+        Number(entry[0]) || 0,
+        Number(entry[1]) || 0,
+        dims === 3 ? Number(entry[2]) || 0 : 0,
+      ];
+    }
+    const base = index * dims;
+    if (base + 1 >= source.length) return null;
+    return [
+      Number(source[base]) || 0,
+      Number(source[base + 1]) || 0,
+      dims === 3 ? Number(source[base + 2]) || 0 : 0,
+    ];
+  }
+
+  function resolveVectorIndex(value, count) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return null;
+    let index = Math.trunc(numeric);
+    if (state.indexByRow.has(value)) index = state.indexByRow.get(value);
+    else if (state.indexByRow.has(numeric)) index = state.indexByRow.get(numeric);
+    if (!Number.isInteger(index) || index < 0 || index >= count) return null;
+    return index;
+  }
+
+  function rebuildVectors() {
+    clearGroup(groups.vectors);
+    const config = state.displacement;
+    if (!config) return;
+    const from = Array.isArray(config.fromCoords) ? config.fromCoords : [];
+    const to = Array.isArray(config.toCoords) ? config.toCoords : [];
+    if (!from.length || !to.length) return;
+    const vectorDims = config.dims === 2 || config.dims === 3 ? config.dims : state.dims;
+    const count = Math.min(coordsLength(from, vectorDims), coordsLength(to, vectorDims));
+    if (!count) return;
+
+    let selected;
+    if (Array.isArray(config.indices)) {
+      selected = config.indices
+        .map((value) => resolveVectorIndex(value, count))
+        .filter((index) => index !== null);
+    } else {
+      selected = [];
+      const limit = Math.min(count, 300);
+      for (let index = 0; index < limit; index++) selected.push(index);
+    }
+
+    const highlightSet = new Set();
+    if (Array.isArray(config.highlightIndices)) {
+      config.highlightIndices.forEach((value) => {
+        const index = resolveVectorIndex(value, count);
+        if (index !== null) highlightSet.add(index);
+      });
+    }
+
+    const normalPositions = [];
+    const highlightPositions = [];
+    const endpointPositions = [];
+    selected.forEach((index) => {
+      if (index < 0 || index >= count) return;
+      const fromRaw = coordsAt(from, index, vectorDims);
+      const toRaw = coordsAt(to, index, vectorDims);
+      if (!fromRaw || !toRaw) return;
+      const start = toWorld(fromRaw, vectorDims);
+      const end = toWorld(toRaw, vectorDims);
+      if (highlightSet.has(index)) {
+        highlightPositions.push([start, end]);
+        endpointPositions.push(...end);
+      } else {
+        normalPositions.push(...start, ...end);
+      }
+    });
+
+    if (normalPositions.length) {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute(
+        "position",
+        new THREE.BufferAttribute(new Float32Array(normalPositions), 3)
+      );
+      const material = new THREE.LineBasicMaterial({
+        color: config.color,
+        transparent: true,
+        opacity: config.opacity,
+        depthWrite: false,
+      });
+      groups.vectors.add(new THREE.LineSegments(geometry, material));
+    }
+
+    highlightPositions.forEach(([start, end]) => {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute(
+        "position",
+        new THREE.BufferAttribute(new Float32Array([...start, ...end]), 3)
+      );
+      const material = new THREE.LineBasicMaterial({
+        color: config.highlightColor,
+        transparent: true,
+        opacity: 0.98,
+        linewidth: 2,
+        depthWrite: false,
+      });
+      groups.vectors.add(new THREE.Line(geometry, material));
+    });
+
+    if (endpointPositions.length) {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute(
+        "position",
+        new THREE.BufferAttribute(new Float32Array(endpointPositions), 3)
+      );
+      const material = new THREE.PointsMaterial({
+        color: config.highlightColor,
+        size: state.dims === 3 ? 0.06 : 9,
+        sizeAttenuation: state.dims === 3,
+        map: dotTexture,
+        transparent: true,
+        opacity: 0.98,
+        alphaTest: 0.02,
+        depthWrite: false,
+      });
+      groups.vectors.add(new THREE.Points(geometry, material));
+    }
+  }
+
   function setData({ rows = [], coords = [], dims = 2, colors = [] }) {
     state.rows = Array.from(rows);
     state.dims = dims === 3 ? 3 : 2;
     state.indexByRow = new Map(state.rows.map((row, index) => [row, index]));
     state.rawPoints = parseFlatCoords(coords, state.rows, state.dims);
-    state.bounds = computeBounds(state.rawPoints);
-    state.worldPoints = state.rawPoints.map(normalizePoint);
+    state.bounds = resolveBounds();
+    state.worldPoints = state.rawPoints.map((point) => toWorld(point, state.dims));
     state.colors = state.rows.map((_, index) => colors[index] || "#60a5fa");
     if (state.cameraDims !== state.dims) applyCamera(state.dims);
     rebuildPoints();
@@ -401,7 +559,9 @@ export function createViewer(
     rebuildSelection();
     rebuildCurrent();
     rebuildTrajectories();
+    rebuildVectors();
     render();
+    notifyCameraChange();
   }
 
   function setPath({ rows = [], trail = 15, dimOthers = true } = {}) {
@@ -436,14 +596,73 @@ export function createViewer(
 
   function setDims(dims) {
     state.dims = dims === 3 ? 3 : 2;
-    state.bounds = computeBounds(state.rawPoints);
-    state.worldPoints = state.rawPoints.map(normalizePoint);
+    state.bounds = resolveBounds();
+    state.worldPoints = state.rawPoints.map((point) => toWorld(point, state.dims));
     rebuildPoints();
     rebuildPath();
     rebuildSelection();
     rebuildCurrent();
     rebuildTrajectories();
+    rebuildVectors();
     applyCamera(state.dims);
+    render();
+    notifyCameraChange();
+  }
+
+  function getBounds() {
+    return { ...state.bounds };
+  }
+
+  function setSharedBounds(bounds) {
+    if (bounds === null || bounds === undefined) {
+      state.sharedBounds = null;
+    } else {
+      state.sharedBounds = {
+        cx: Number(bounds.cx) || 0,
+        cy: Number(bounds.cy) || 0,
+        cz: Number(bounds.cz) || 0,
+        span: Number(bounds.span) || 1,
+      };
+    }
+    state.bounds = resolveBounds();
+    state.worldPoints = state.rawPoints.map((point) => toWorld(point, state.dims));
+    rebuildPoints();
+    rebuildPath();
+    rebuildSelection();
+    rebuildCurrent();
+    rebuildTrajectories();
+    rebuildVectors();
+    render();
+    notifyCameraChange();
+  }
+
+  function setDisplacementVectors({
+    fromCoords = [],
+    toCoords = [],
+    indices = null,
+    highlightIndices = [],
+    color = "#60a5fa",
+    highlightColor = "#f59e0b",
+    opacity = 0.55,
+    dims = null,
+  } = {}) {
+    state.displacement = {
+      fromCoords: Array.isArray(fromCoords) ? fromCoords : [],
+      toCoords: Array.isArray(toCoords) ? toCoords : [],
+      indices: Array.isArray(indices) ? indices : null,
+      highlightIndices: Array.isArray(highlightIndices) ? highlightIndices : [],
+      color,
+      highlightColor,
+      opacity,
+      dims,
+    };
+    rebuildVectors();
+    render();
+  }
+
+  function clearDisplacementVectors() {
+    state.displacement = null;
+    clearGroup(groups.vectors);
     render();
   }
 
@@ -615,6 +834,7 @@ export function createViewer(
   observer.observe(canvas);
   applyCamera(2);
   resize();
+  ready = true;
 
   return {
     setData,
@@ -624,6 +844,10 @@ export function createViewer(
     setSelection,
     setCurrent,
     setDims,
+    getBounds,
+    setSharedBounds,
+    setDisplacementVectors,
+    clearDisplacementVectors,
     resize,
     screenPosition,
     rowsInScreenRect,
@@ -639,6 +863,7 @@ export function createViewer(
       clearGroup(groups.trajectories);
       clearGroup(groups.points);
       clearGroup(groups.path);
+      clearGroup(groups.vectors);
       dotTexture.dispose();
       clearGroup(groups.selection);
       clearGroup(groups.current);

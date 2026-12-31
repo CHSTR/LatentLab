@@ -4,6 +4,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -18,6 +19,7 @@ from latentlab.metrics import (
     directional_analysis,
     factor_decomposition_by_depth,
     knn_neighbors,
+    layer_geometry,
     neighborhood_preservation,
     probe_by_depth,
     readout_robustness_by_depth,
@@ -28,6 +30,10 @@ from latentlab.metrics import (
 from latentlab.projection import project_layers_aligned
 from latentlab.report import ReportRunInput, build_report
 from latentlab.store import RunStore
+
+logger = logging.getLogger(__name__)
+
+MAX_BODY_BYTES = 16 * 1024 * 1024
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -46,6 +52,10 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
 }
 
 
+class PayloadTooLargeError(ValueError):
+    """Raised when a request body exceeds MAX_BODY_BYTES (HTTP 413)."""
+
+
 def _strict_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer")
@@ -60,7 +70,14 @@ class RunEntry:
 
 
 def _coerce_store(item: str | Path | RunStore) -> RunStore:
-    return item if isinstance(item, RunStore) else RunStore(item)
+    if isinstance(item, RunStore):
+        return item
+    p = Path(item).expanduser().resolve()
+    if p.is_file() and (p.suffix == ".zip" or p.name.endswith(".llab.zip")):
+        from latentlab.experiment import unpack_bundle
+
+        p = unpack_bundle(p)
+    return RunStore(p)
 
 
 class ObservatoryBackend:
@@ -82,33 +99,6 @@ class ObservatoryBackend:
     ) -> None:
         from latentlab.planning import MultiPlanningStore, PlanningStore, open_planning_store
 
-        self.planning_store: PlanningStore | MultiPlanningStore | None = None
-        if planning_dir is not None:
-            self.planning_store = open_planning_store(planning_dir)
-        else:
-            env_plan = os.environ.get("FVP_PLANNING_DIR")
-            if env_plan:
-                specs = [s.strip() for s in env_plan.split(os.pathsep) if s.strip()]
-                valid_specs = []
-                for s in specs:
-                    p = Path(s.split("=", 1)[-1] if "=" in s and not Path(s).expanduser().exists() else s).expanduser()
-                    if (p / "index.json").exists():
-                        valid_specs.append(s)
-                if valid_specs:
-                    self.planning_store = open_planning_store(valid_specs)
-            else:
-                avp_root = Path("/run/media/chr/phd/math_ideas/adaptive_value_planner")
-                discovered: list[tuple[str | None, Path]] = []
-                if (avp_root / "planning_runs" / "index.json").exists():
-                    discovered.append(("LeWM + SADL", avp_root / "planning_runs"))
-                if avp_root.exists():
-                    for work_dir in sorted(avp_root.glob("work_*")):
-                        pr = work_dir / "planning_runs"
-                        if (pr / "index.json").exists():
-                            discovered.append((None, pr))
-                if discovered:
-                    self.planning_store = open_planning_store(discovered)
-
         if runs is not None:
             entries = list(runs)
         elif store is not None:
@@ -129,12 +119,51 @@ class ObservatoryBackend:
                         store=compare_store,
                     )
                 )
-        elif self.planning_store is not None:
-            entries = []
         else:
-            raise ValueError("Either store, runs, or planning_dir must be provided")
+            entries = []
+
+        self.planning_store: PlanningStore | MultiPlanningStore | None = None
+        if planning_dir is not None:
+            self.planning_store = open_planning_store(planning_dir)
+        else:
+            # 1) First check embedded <run>/planning/index.json inside loaded Experiments
+            embedded_plans: list[tuple[str | None, Path]] = []
+            for e in entries:
+                ep_idx = e.store.planning_dir / "index.json"
+                if ep_idx.exists():
+                    embedded_plans.append((e.label if len(entries) > 1 else None, e.store.planning_dir))
+            if embedded_plans:
+                self.planning_store = (
+                    open_planning_store(embedded_plans[0][1])
+                    if len(embedded_plans) == 1 and embedded_plans[0][0] is None
+                    else open_planning_store(embedded_plans)
+                )
+            else:
+                env_plan = os.environ.get("LATENTLAB_PLANNING_DIR") or os.environ.get("FVP_PLANNING_DIR")
+                if env_plan:
+                    specs = [s.strip() for s in env_plan.split(os.pathsep) if s.strip()]
+                    valid_specs = []
+                    for s in specs:
+                        p = Path(s.split("=", 1)[-1] if "=" in s and not Path(s).expanduser().exists() else s).expanduser()
+                        if (p / "index.json").exists():
+                            valid_specs.append(s)
+                    if valid_specs:
+                        self.planning_store = open_planning_store(valid_specs)
+                else:
+                    avp_root = Path("/run/media/chr/phd/math_ideas/adaptive_value_planner")
+                    discovered: list[tuple[str | None, Path]] = []
+                    if (avp_root / "planning_runs" / "index.json").exists():
+                        discovered.append(("LeWM + SADL", avp_root / "planning_runs"))
+                    if avp_root.exists():
+                        for work_dir in sorted(avp_root.glob("work_*")):
+                            pr = work_dir / "planning_runs"
+                            if (pr / "index.json").exists():
+                                discovered.append((None, pr))
+                    if discovered:
+                        self.planning_store = open_planning_store(discovered)
+
         if not entries and self.planning_store is None:
-            raise ValueError("At least one run or planning_dir is required")
+            raise ValueError("Either store, runs, or planning_dir must be provided")
 
         self.runs: list[RunEntry] = entries
         self._runs_by_id: dict[str, RunEntry] = {e.id: e for e in self.runs}
@@ -153,9 +182,12 @@ class ObservatoryBackend:
         self._probe_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._cmp_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._attention_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._evolution_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._max_cache = int(max_cache_entries)
 
     def _get_entry(self, run_id: str | None = None) -> RunEntry:
+        if not self.runs:
+            raise KeyError("No RunStore loaded")
         if not run_id:
             return self.runs[0]
         if run_id not in self._runs_by_id:
@@ -176,8 +208,12 @@ class ObservatoryBackend:
             "label": entry.label,
             "root": str(entry.store.root),
             "model": meta.get("model", {}),
+            "roles": dict(meta.get("roles") or {}),
             "num_samples": int(meta.get("num_samples", 0)),
             "steps": [int(s) for s in meta.get("steps", [])],
+            "dynamics_steps": entry.store.list_dynamics_steps(),
+            "has_dynamics": bool(entry.store.list_dynamics_steps()),
+            "has_planning": (entry.store.planning_dir / "index.json").exists(),
             "updated_at": meta.get("updated_at"),
         }
 
@@ -202,12 +238,16 @@ class ObservatoryBackend:
                 "has_compare": False,
                 "compare": None,
                 "runs": [],
+                "roles": {},
+                "dynamics_steps": [],
+                "has_dynamics": False,
                 "has_planning": self.planning_store is not None,
             }
         entry = self._get_entry(run_id)
         meta = entry.store.read_meta()
         all_runs = [self._entry_meta_dict(e) for e in self.runs]
         compare_info = all_runs[1] if len(all_runs) >= 2 else None
+        dyn_steps = entry.store.list_dynamics_steps()
         return {
             "version": meta.get("version", 2),
             "run_id": entry.id,
@@ -216,6 +256,7 @@ class ObservatoryBackend:
             "title": self.title,
             "root": str(entry.store.root),
             "model": meta.get("model", {}),
+            "roles": dict(meta.get("roles") or {}),
             "num_samples": int(meta.get("num_samples", 0)),
             "has_images": bool(meta.get("has_images", False)),
             "has_texts": bool(meta.get("has_texts", False)),
@@ -223,6 +264,8 @@ class ObservatoryBackend:
             "metadata": meta.get("metadata", {}),
             "texts": meta.get("texts", []),
             "steps": [int(s) for s in meta.get("steps", [])],
+            "dynamics_steps": dyn_steps,
+            "has_dynamics": bool(dyn_steps) or any(r["has_dynamics"] for r in all_runs),
             "updated_at": meta.get("updated_at"),
             "has_compare": len(all_runs) >= 2,
             "compare": compare_info,
@@ -252,8 +295,479 @@ class ObservatoryBackend:
     def planning_export_gif(self, body: dict[str, Any]) -> tuple[bytes, str]:
         return self._require_planning().export_gif(body)
 
+    def planning_retrieve_steps(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Retrieve nearest real observed frame for each 2D/3D PCA step point."""
+        if not isinstance(body, dict):
+            raise ValueError("body must be a JSON object")
+        task = body.get("task")
+        if not isinstance(task, str) or not task.strip():
+            raise ValueError("task must be a non-empty string")
+        pts_raw = body.get("pts")
+        if not isinstance(pts_raw, list):
+            raise ValueError("pts must be a list of 2D or 3D coordinates")
+        pts: list[list[float]] = []
+        for i, p in enumerate(pts_raw):
+            if not isinstance(p, (list, tuple)) or len(p) not in (2, 3):
+                raise ValueError(f"pts[{i}] must be a 2D or 3D coordinate")
+            try:
+                vals = [float(v) for v in p]
+            except (TypeError, ValueError):
+                raise ValueError(f"pts[{i}] must contain numeric coordinates") from None
+            if not all(bool(np.isfinite(v)) for v in vals):
+                raise ValueError(f"pts[{i}] must contain finite coordinates")
+            if len(vals) == 2:
+                vals.append(0.0)
+            pts.append(vals)
+        store = self._require_planning()
+        steps = store.retrieve_trajectory_steps(task, pts) if pts else []
+        return {"task": task, "steps": steps}
+
+    def planning_bg_binary(self, task: str) -> tuple[bytes, tuple[int, int]]:
+        """Return compact little-endian float32 bytes for a task's 3D PCA background cloud."""
+        pca = self.planning_pca(task)
+        bg = np.asarray(pca.get("bg_3d") or [], dtype="<f4")
+        if bg.ndim != 2 or bg.shape[1] != 3:
+            bg = np.zeros((0, 3), dtype="<f4")
+        bg = np.ascontiguousarray(bg, dtype="<f4")
+        return bg.tobytes(), (int(bg.shape[0]), 3)
+
+    def dynamics_summary(
+        self, run_id: str | None = None, step: int | None = None
+    ) -> dict[str, Any]:
+        entry = self._get_entry(run_id)
+        summary = entry.store.read_dynamics_summary(step)
+        return {
+            "run_id": entry.id,
+            "label": entry.label,
+            "available_steps": entry.store.list_dynamics_steps(),
+            **summary,
+        }
+
+    def dynamics_projection(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Shared-PCA 2D/3D projection of anchor/true/predicted horizons + high-D pair metrics."""
+        if not isinstance(body, dict):
+            raise ValueError("body must be a JSON object")
+        entry = self._get_entry(body.get("run_id"))
+        step_raw = body.get("step")
+        step = _strict_int(step_raw, "step") if step_raw is not None else None
+        dims = _strict_int(body.get("dims", 2), "dims")
+        if dims not in (2, 3):
+            raise ValueError("dims must be 2 or 3")
+        max_points = _strict_int(body.get("max_points", 400), "max_points")
+        max_points = int(min(1000, max(16, max_points)))
+        left_key = str(body.get("left_key") or "real:1")
+        right_key = str(body.get("right_key") or "pred:1")
+
+        norm = entry.store.load_rollout_arrays(step)
+        z_anchor = np.asarray(norm["z_anchor"], dtype=np.float64)
+        z_true_h = np.asarray(norm["z_true_h"], dtype=np.float64)
+        z_pred_h = np.asarray(norm["z_pred_h"], dtype=np.float64)
+        ep_ids = np.asarray(norm["episode_ids"])
+        H = int(norm["horizon"])
+        D = int(norm["dim"])
+        M = int(z_anchor.shape[0])
+
+        if M > max_points:
+            idx = np.linspace(0, M - 1, max_points, dtype=int)
+        else:
+            idx = np.arange(M, dtype=int)
+        n = int(idx.shape[0])
+
+        mu = z_anchor.mean(axis=0)
+        Z = z_anchor[idx] - mu
+        k = min(dims, D)
+        _, _, Vt = np.linalg.svd(Z, full_matrices=False)
+        V = np.asarray(Vt[:k], dtype=np.float64)
+        if k < dims:
+            V = np.vstack([V, np.zeros((dims - k, D), dtype=np.float64)])
+
+        def _proj(mat: np.ndarray) -> np.ndarray:
+            return (np.asarray(mat, dtype=np.float64) - mu) @ V.T
+
+        def _l2(mat: np.ndarray) -> list[float]:
+            vals = np.linalg.norm(np.asarray(mat, dtype=np.float64), axis=1)
+            return [float(v) if np.isfinite(v) else None for v in vals]
+
+        def _drift(a: np.ndarray, b: np.ndarray) -> list[float | None]:
+            vals = np.linalg.norm(
+                np.asarray(b, dtype=np.float64) - np.asarray(a, dtype=np.float64), axis=1
+            ) / rms
+            return [float(v) if np.isfinite(v) else None for v in vals]
+
+        rms = float(np.sqrt(np.mean(np.sum((z_anchor - mu) ** 2, axis=1))))
+        if not np.isfinite(rms) or rms <= 1e-12:
+            rms = 1.0
+
+        anchor_sub = z_anchor[idx]
+        raw_by_key: dict[str, np.ndarray] = {"real:0": anchor_sub}
+        states: dict[str, Any] = {
+            "real:0": {
+                "label": "Real z_t (h=0)",
+                "coords": _proj(anchor_sub).tolist(),
+                "norms": _l2(anchor_sub),
+                "drift_norm": [0.0] * n,
+            }
+        }
+        for h in range(1, H + 1):
+            true_raw = z_true_h[idx, h - 1]
+            finite_true = np.isfinite(true_raw).all(axis=1)
+            true_fallback = np.where(finite_true[:, None], true_raw, anchor_sub)
+            raw_by_key[f"real:{h}"] = true_fallback
+            states[f"real:{h}"] = {
+                "label": f"Real z_t+{h} (h={h})",
+                "coords": _proj(true_fallback).tolist(),
+                "norms": _l2(true_fallback),
+                "drift_norm": [0.0] * n,
+                "valid": [bool(v) for v in finite_true],
+            }
+            pred_raw = z_pred_h[idx, h - 1]
+            raw_by_key[f"pred:{h}"] = pred_raw
+            states[f"pred:{h}"] = {
+                "label": f"Pred z_t+{h} (h={h})",
+                "coords": _proj(pred_raw).tolist(),
+                "norms": _l2(pred_raw),
+                "drift_norm": _drift(true_fallback, pred_raw),
+            }
+
+        available_keys = ["real:0"]
+        for h in range(1, H + 1):
+            available_keys.append(f"real:{h}")
+            available_keys.append(f"pred:{h}")
+        if left_key not in states:
+            left_key = "real:1" if "real:1" in states else left_key
+        if right_key not in states:
+            right_key = "pred:1" if "pred:1" in states else right_key
+
+        L_all = np.asarray(raw_by_key[left_key], dtype=np.float64)
+        R_all = np.asarray(raw_by_key[right_key], dtype=np.float64)
+        finite = np.isfinite(L_all).all(axis=1) & np.isfinite(R_all).all(axis=1)
+        Lf = L_all[finite]
+        Rf = R_all[finite]
+        n_f = int(Lf.shape[0])
+
+        pair_metrics: dict[str, Any] = {
+            "n_finite": n_f,
+            "unbiased_cka": None,
+            "directional": None,
+            "knn_overlap": None,
+            "trustworthiness": None,
+            "continuity": None,
+            "drift_norm": 0.0,
+            "p90_drift_norm": 0.0,
+            "cosine_centered": 0.0,
+            "rank_left": None,
+            "rank_right": None,
+            "variance_ratio": None,
+        }
+        if n_f > 0:
+            disp_f = np.linalg.norm(Rf - Lf, axis=1) / rms
+            pair_metrics["drift_norm"] = float(np.mean(disp_f))
+            pair_metrics["p90_drift_norm"] = float(np.percentile(disp_f, 90))
+            Lc, Rc = Lf - mu, Rf - mu
+            ln = np.linalg.norm(Lc, axis=1)
+            rn = np.linalg.norm(Rc, axis=1)
+            denom = ln * rn
+            cos = np.zeros(n_f, dtype=np.float64)
+            ok = denom > 1e-12
+            cos[ok] = np.sum(Lc[ok] * Rc[ok], axis=1) / denom[ok]
+            pair_metrics["cosine_centered"] = float(np.mean(cos))
+            if n_f >= 4:
+                pair_metrics["unbiased_cka"] = unbiased_linear_cka(Lf, Rf)
+            if n_f >= 3:
+                dire = directional_analysis(Lf, Rf)
+                per_sample = dire.pop("per_sample_hidden_error", None)
+                if per_sample is not None:
+                    finite_ps = [float(v) for v in per_sample if v is not None and np.isfinite(v)]
+                    dire["mean_per_sample_hidden_error"] = (
+                        float(np.mean(finite_ps)) if finite_ps else None
+                    )
+                pair_metrics["directional"] = dire
+            if n_f >= 3:
+                nb = neighborhood_preservation(Lf, Rf, k=min(10, max(2, n - 2)))
+                nb.pop("per_sample_distortion", None)
+                pair_metrics["knn_overlap"] = nb.get("knn_overlap")
+                pair_metrics["trustworthiness"] = nb.get("trustworthiness")
+                pair_metrics["continuity"] = nb.get("continuity")
+            pair_metrics["rank_left"] = layer_geometry(Lf).get("effective_rank")
+            pair_metrics["rank_right"] = layer_geometry(Rf).get("effective_rank")
+            if n_f >= 2:
+                tr_r = float(np.sum((Rf - Rf.mean(axis=0)) ** 2) / (n_f - 1))
+                tr_l = float(np.sum((Lf - Lf.mean(axis=0)) ** 2) / (n_f - 1))
+                pair_metrics["variance_ratio"] = tr_r / max(tr_l, 1e-12)
+
+        disp_all = np.linalg.norm(R_all - L_all, axis=1) / rms
+        per_sample_displacement: list[float | None] = [
+            round(float(v), 4) if np.isfinite(v) else None for v in disp_all
+        ]
+        ep_sub = ep_ids[idx]
+        order = np.argsort(-np.where(np.isfinite(disp_all), disp_all, -np.inf))
+        top_movers: list[dict[str, Any]] = []
+        for i in order:
+            if not np.isfinite(disp_all[i]):
+                continue
+            row_i = int(i)
+            ep_val = ep_sub[row_i]
+            top_movers.append(
+                {
+                    "row": row_i,
+                    "displacement": round(float(disp_all[row_i]), 4),
+                    "episode": int(ep_val) if isinstance(ep_val, (int, np.integer)) else str(ep_val),
+                }
+            )
+            if len(top_movers) >= 8:
+                break
+
+        pair_metrics["per_sample_displacement"] = per_sample_displacement
+        pair_metrics["top_movers"] = top_movers
+
+        return {
+            "run_id": entry.id,
+            "label": entry.label,
+            "step": int(norm["step"]),
+            "horizon": H,
+            "dim": D,
+            "dims": dims,
+            "n": n,
+            "episode_ids": ep_sub.tolist(),
+            "left_key": left_key,
+            "right_key": right_key,
+            "available_keys": available_keys,
+            "states": states,
+            "pair_metrics": pair_metrics,
+        }
+
+    def planner_attribution(
+        self,
+        run_id: str | None = None,
+        task: str | None = None,
+        max_episodes: int = 80,
+    ) -> dict[str, Any]:
+        """Compute 4-axis planner failure attribution across mounted planning episodes."""
+        from latentlab.metrics.attribution import attribute_planner_failures
+
+        store = self._require_planning()
+        cat = store.catalog()
+        episodes: list[dict[str, Any]] = []
+        for t in cat.get("tasks", []):
+            tid = str(t.get("id", ""))
+            if task and tid != task:
+                continue
+            for bench in t.get("benchmarks", []):
+                bid = str(bench.get("id", ""))
+                for ep_meta in bench.get("episodes", []):
+                    if len(episodes) >= max_episodes:
+                        break
+                    ep_idx = int(ep_meta.get("ep_idx", ep_meta.get("episode_id", 0)))
+                    planners = ep_meta.get("planners") or [p["id"] for p in t.get("planners", [])]
+                    for pl in planners:
+                        if len(episodes) >= max_episodes:
+                            break
+                        try:
+                            ep_doc = store.load_episode(tid, bid, ep_idx, str(pl))
+                            ep_doc.setdefault("task", tid)
+                            ep_doc.setdefault("benchmark", bid)
+                            ep_doc.setdefault("episode_id", ep_idx)
+                            ep_doc.setdefault("planner", str(pl))
+                            episodes.append(ep_doc)
+                        except FileNotFoundError:
+                            continue
+
+        enc_summary = None
+        dyn_summary = None
+        if self.runs:
+            entry = self._get_entry(run_id)
+            steps = entry.store.list_steps()
+            if steps:
+                try:
+                    enc_summary = entry.store.read_step_summary(steps[-1])
+                except Exception:
+                    enc_summary = None
+            if entry.store.list_dynamics_steps():
+                try:
+                    dyn_summary = entry.store.read_dynamics_summary()
+                except Exception:
+                    dyn_summary = None
+
+        return attribute_planner_failures(
+            episodes,
+            dynamics_summary=dyn_summary,
+            encoder_summary=enc_summary,
+        )
+
+    def unified_summary(self) -> dict[str, Any]:
+        """Unified landing payload combining Encoder, Dynamics, and Planner Attribution KPIs."""
+        rows: list[dict[str, Any]] = []
+        all_anomalies: list[dict[str, Any]] = []
+        for entry in self.runs:
+            meta = entry.store.read_meta()
+            steps = entry.store.list_steps()
+            enc_kpis: dict[str, Any] = {}
+            roles = dict(meta.get("roles") or {})
+            if steps:
+                try:
+                    s = entry.store.read_step_summary(steps[-1])
+                    ref = s.get("ref_layer")
+                    g_ref = (s.get("geometry") or {}).get(ref, {}) if ref else {}
+                    dire = s.get("directional_vs_ref") or {}
+                    max_hid = max(
+                        (float(v.get("hidden_variance_fraction", 0.0)) for v in dire.values() if isinstance(v, Mapping)),
+                        default=0.0,
+                    )
+                    enc_kpis = {
+                        "step": steps[-1],
+                        "num_layers": len(s.get("layers", [])),
+                        "ref_layer": ref,
+                        "effective_rank": g_ref.get("effective_rank"),
+                        "effective_rank_ratio": g_ref.get("effective_rank_ratio"),
+                        "anisotropy": g_ref.get("anisotropy_raw") if g_ref.get("anisotropy_raw") is not None else g_ref.get("anisotropy_centered"),
+                        "anisotropy_centered": g_ref.get("anisotropy_centered"),
+                        "offdiag_corr_rms": g_ref.get("offdiag_corr_rms"),
+                        "max_hidden_var": round(max_hid, 4),
+                        "anomaly_count": len(s.get("anomalies", [])),
+                    }
+                    for a in s.get("anomalies", [])[:4]:
+                        all_anomalies.append({"run": entry.label, "source": "encoder", **a})
+                except Exception:
+                    pass
+
+            dyn_kpis: dict[str, Any] = {}
+            if entry.store.list_dynamics_steps():
+                try:
+                    ds = entry.store.read_dynamics_summary()
+                    dyn_kpis = dict(ds.get("kpis") or {})
+                    dyn_kpis["horizon"] = ds.get("horizon")
+                    for a in ds.get("anomalies", [])[:4]:
+                        all_anomalies.append({"run": entry.label, "source": "dynamics", **a})
+                except Exception:
+                    pass
+
+            rows.append(
+                {
+                    "id": entry.id,
+                    "label": entry.label,
+                    "roles": roles,
+                    "encoder": enc_kpis,
+                    "dynamics": dyn_kpis,
+                }
+            )
+
+        attribution = None
+        if self.planning_store is not None:
+            try:
+                attribution = self.planner_attribution()
+            except Exception:
+                attribution = None
+
+        return {
+            "title": self.title or (self.runs[0].label if self.runs else "LatentLab World-Model Observatory"),
+            "has_runs": bool(self.runs),
+            "has_dynamics": any(bool(r["dynamics"]) for r in rows),
+            "has_planning": self.planning_store is not None,
+            "runs": rows,
+            "attribution": attribution,
+            "anomalies": all_anomalies[:16],
+        }
+
+    def export_latex_table(self) -> dict[str, str]:
+        """Generate a publication-ready LaTeX booktabs table + Markdown summary of loaded runs."""
+        summ = self.unified_summary()
+        runs = summ.get("runs") or []
+
+        def _f(v: Any, digits: int = 2) -> str:
+            if v is None:
+                return "--"
+            try:
+                return f"{float(v):.{digits}f}"
+            except (TypeError, ValueError):
+                return str(v)
+
+        has_dyn = summ.get("has_dynamics", False)
+        cols = ["Run", "Eff. Rank", "Rank Ratio", "Anisotropy", "Max Hidden"]
+        if has_dyn:
+            cols += ["Drift@1", "Drift@H", "Beats Pers."]
+
+        tex_lines = [
+            "\\begin{table}[t]",
+            "\\centering",
+            "\\small",
+            f"\\begin{{tabular}}{{l{'r' * (len(cols) - 1)}}}",
+            "\\toprule",
+            " & ".join(cols) + " \\\\",
+            "\\midrule",
+        ]
+        md_lines = [
+            "| " + " | ".join(cols) + " |",
+            "| " + " | ".join(["---"] + ["---:"] * (len(cols) - 1)) + " |",
+        ]
+        for r in runs:
+            e = r.get("encoder") or {}
+            d = r.get("dynamics") or {}
+            vals = [
+                str(r["label"]).replace("_", "\\_"),
+                _f(e.get("effective_rank"), 1),
+                _f(e.get("effective_rank_ratio"), 2),
+                _f(e.get("anisotropy"), 2),
+                _f(e.get("max_hidden_var"), 2),
+            ]
+            md_vals = [
+                str(r["label"]),
+                _f(e.get("effective_rank"), 1),
+                _f(e.get("effective_rank_ratio"), 2),
+                _f(e.get("anisotropy"), 2),
+                _f(e.get("max_hidden_var"), 2),
+            ]
+            if has_dyn:
+                vals += [
+                    _f(d.get("drift_h1"), 2),
+                    _f(d.get("drift_h_end"), 2),
+                    str(d.get("beats_persistence_until_h", "--")),
+                ]
+                md_vals += [
+                    _f(d.get("drift_h1"), 2),
+                    _f(d.get("drift_h_end"), 2),
+                    str(d.get("beats_persistence_until_h", "--")),
+                ]
+            tex_lines.append(" & ".join(vals) + " \\\\")
+            md_lines.append("| " + " | ".join(md_vals) + " |")
+
+        tex_lines += [
+            "\\bottomrule",
+            "\\end{tabular}",
+            f"\\caption{{LatentLab diagnostic comparison ({summ['title']}).}}",
+            "\\label{tab:latentlab_summary}",
+            "\\end{table}",
+        ]
+        return {"latex": "\n".join(tex_lines), "markdown": "\n".join(md_lines)}
+
     def evolution(self, run_id: str | None = None) -> dict[str, Any]:
-        return self._get_entry(run_id).store.training_evolution()
+        entry = self._get_entry(run_id)
+        meta = entry.store.read_meta()
+        try:
+            st = entry.store.run_path.stat()
+            mtime_ns: int | None = st.st_mtime_ns
+            size: int | None = st.st_size
+        except OSError:
+            mtime_ns, size = None, None
+        try:
+            steps_key = tuple(int(s) for s in meta.get("steps", []))
+        except (TypeError, ValueError):
+            steps_key = ()
+        cache_key = (
+            entry.id,
+            mtime_ns,
+            size,
+            meta.get("updated_at"),
+            steps_key,
+        )
+        with self._lock:
+            cached = self._evolution_cache.get(cache_key)
+            if cached is not None:
+                self._evolution_cache.move_to_end(cache_key)
+                return cached
+        result = entry.store.training_evolution()
+        with self._lock:
+            self._cache_put(self._evolution_cache, cache_key, result)
+        return result
 
     def step_summary(self, step: int, run_id: str | None = None) -> dict[str, Any]:
         return self._get_entry(run_id).store.read_step_summary(int(step))
@@ -935,6 +1449,8 @@ class ObservatoryBackend:
 
     def report_api(self, body: dict[str, Any]) -> dict[str, Any]:
         """Generate structured Markdown + JSON diagnostic report across loaded run(s)."""
+        if not self.runs:
+            raise KeyError("No RunStore loaded")
         steps_req = body.get("steps") or {}
         probe_target = body.get("target") or body.get("probe_target") or None
         probe_targets = body.get("targets") or body.get("probe_targets") or None
@@ -995,10 +1511,19 @@ def make_handler(backend: ObservatoryBackend):
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0") or 0)
-            if length <= 0:
+            if length < 0:
+                raise ValueError("Content-Length must be non-negative")
+            if length > MAX_BODY_BYTES:
+                raise PayloadTooLargeError(
+                    f"Request body too large: {length} bytes exceeds {MAX_BODY_BYTES}"
+                )
+            if length == 0:
                 return {}
             raw = self.rfile.read(length)
-            return json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Request body must be a JSON object")
+            return data
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlsplit(self.path)
@@ -1014,8 +1539,59 @@ def make_handler(backend: ObservatoryBackend):
                         return
                     self._send_bytes(200, ctype, asset.read_bytes())
                     return
+                if any(
+                    path.startswith(prefix)
+                    for prefix in ("/styles/", "/core/", "/charts/", "/views/", "/vendor/")
+                ):
+                    rel = path.lstrip("/")
+                    asset = (WEB_DIR / rel).resolve()
+                    web_root = WEB_DIR.resolve()
+                    if not str(asset).startswith(str(web_root)) or not asset.is_file():
+                        self._send_json(404, {"error": f"Missing static asset: {rel}"})
+                        return
+                    ext = asset.suffix.lower()
+                    ctype = (
+                        "text/css; charset=utf-8"
+                        if ext == ".css"
+                        else "text/javascript; charset=utf-8"
+                        if ext == ".js"
+                        else "image/svg+xml"
+                        if ext == ".svg"
+                        else "application/octet-stream"
+                    )
+                    self._send_bytes(200, ctype, asset.read_bytes())
+                    return
                 if path == "/api/run":
                     self._send_json(200, backend.run_info(run_id))
+                    return
+                if path == "/api/summary":
+                    self._send_json(200, backend.unified_summary())
+                    return
+                if path == "/api/dynamics":
+                    step_q = qs.get("step", [None])[0]
+                    step_i = int(step_q) if step_q is not None and step_q != "" else None
+                    self._send_json(200, backend.dynamics_summary(run_id=run_id, step=step_i))
+                    return
+                if path == "/api/attribution":
+                    task_q = qs.get("task", [None])[0] or None
+                    self._send_json(200, backend.planner_attribution(run_id=run_id, task=task_q))
+                    return
+                if path == "/api/export/latex":
+                    self._send_json(200, backend.export_latex_table())
+                    return
+                if path.startswith("/api/bin/planning/bg/"):
+                    task = path[len("/api/bin/planning/bg/") :]
+                    raw_bytes, shape = backend.planning_bg_binary(task)
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("X-LatentLab-Shape", f"{shape[0]},{shape[1]}")
+                        self.send_header("Content-Length", str(len(raw_bytes)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(raw_bytes)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
                     return
                 if path == "/api/evolution":
                     self._send_json(200, backend.evolution(run_id))
@@ -1063,6 +1639,7 @@ def make_handler(backend: ObservatoryBackend):
             except (ValueError, json.JSONDecodeError) as err:
                 self._send_json(400, {"error": str(err)})
             except Exception as err:
+                logger.exception("Unhandled error on %s %s", self.command, path)
                 self._send_json(500, {"error": str(err)})
 
         def do_POST(self) -> None:  # noqa: N802
@@ -1077,6 +1654,9 @@ def make_handler(backend: ObservatoryBackend):
                     return
                 if path == "/api/projection":
                     self._send_json(200, backend.projection(body))
+                    return
+                if path == "/api/dynamics/projection":
+                    self._send_json(200, backend.dynamics_projection(body))
                     return
                 if path == "/api/neighbors":
                     self._send_json(200, backend.neighbors(body))
@@ -1108,6 +1688,9 @@ def make_handler(backend: ObservatoryBackend):
                 if path == "/api/attention":
                     self._send_json(200, backend.attention(body))
                     return
+                if path == "/api/planning/retrieve_steps":
+                    self._send_json(200, backend.planning_retrieve_steps(body))
+                    return
                 if path == "/api/planning/export_gif":
                     gif_bytes, fname = backend.planning_export_gif(body)
                     try:
@@ -1127,9 +1710,12 @@ def make_handler(backend: ObservatoryBackend):
                 self._send_json(404, {"error": f"Not found: {path}"})
             except (KeyError, FileNotFoundError) as err:
                 self._send_json(404, {"error": str(err)})
+            except PayloadTooLargeError as err:
+                self._send_json(413, {"error": str(err)})
             except (ValueError, json.JSONDecodeError) as err:
                 self._send_json(400, {"error": str(err)})
             except Exception as err:
+                logger.exception("Unhandled error on %s %s", self.command, path)
                 self._send_json(500, {"error": str(err)})
 
     return Handler

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import fnmatch
 import inspect
 import math
 import re
 from typing import Any, Callable, Iterable, Mapping, Sequence
+import warnings
 
 import numpy as np
 
@@ -510,15 +512,60 @@ class CaptureResult:
     attention_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
+def resolve_named_taps(
+    model: Any,
+    taps: Mapping[str, str],
+) -> tuple[list[str], dict[str, str]]:
+    """Resolve a mapping of ``{alias: selector}`` into ``(module_names, module_to_alias)``.
+
+    Each selector can be:
+      - an exact module name in ``model.named_modules()`` (e.g. ``"encoder.norm"``)
+      - a glob pattern with ``*`` / ``?`` (e.g. ``"encoder.blocks.*"``)
+      - a regex prefixed with ``"regex:"`` (e.g. ``"regex:^blocks\\.[0-9]+$"``)
+    """
+    named = [name for name, _ in model.named_modules() if name]
+    named_set = set(named)
+    ordered_mods: list[str] = []
+    mod_to_alias: dict[str, str] = {}
+
+    for alias, selector in taps.items():
+        alias_str = str(alias).strip()
+        sel = str(selector).strip()
+        if not alias_str or not sel:
+            continue
+        matched: list[str] = []
+        if sel in named_set:
+            matched = [sel]
+        elif sel.startswith("regex:"):
+            pat = re.compile(sel[len("regex:"):])
+            matched = [n for n in named if pat.search(n)]
+        elif any(ch in sel for ch in ("*", "?", "[")):
+            matched = [n for n in named if fnmatch.fnmatch(n, sel)]
+        else:
+            matched = [n for n in named if n == sel or n.endswith("." + sel)]
+
+        if len(matched) == 1:
+            m = matched[0]
+            if m not in mod_to_alias:
+                ordered_mods.append(m)
+            mod_to_alias[m] = alias_str
+        elif len(matched) > 1:
+            prefix = sel.split("*", 1)[0]
+            for idx, m in enumerate(matched):
+                suffix = m[len(prefix):].lstrip(".") if prefix and m.startswith(prefix) else str(idx)
+                name_out = f"{alias_str}.{suffix}" if suffix else f"{alias_str}.{idx}"
+                if m not in mod_to_alias:
+                    ordered_mods.append(m)
+                mod_to_alias[m] = name_out
+    return ordered_mods, mod_to_alias
+
+
 class LatentProbe:
     """Universal forward-hook probe for ANY PyTorch nn.Module (offline or during training).
 
-    Example:
-        probe = LatentProbe(model, layers="auto")
-        # Offline capture:
-        res = probe.capture(batch)
-        # Or inside a training loop every N steps:
-        probe.log_step(store, step=global_step, batch=canary_batch, scalars={"loss": loss.item()})
+    Supports automatic layer discovery (``layers="auto"``) and explicit named taps
+    (``taps={"vit": "blocks.*", "pre_proj": "norm", "post_proj": "projector"}``) with
+    semantic roles (``roles={"backbone": "pre_proj", "latent": "post_proj"}``).
     """
 
     def __init__(
@@ -526,6 +573,8 @@ class LatentProbe:
         model: Any,
         *,
         layers: str | Sequence[str] | Callable[[str, Any], bool] = "auto",
+        taps: Mapping[str, str] | None = None,
+        roles: Mapping[str, str] | None = None,
         pool: str = "auto",
         eval_mode: bool = False,
         include_norms: bool = False,
@@ -538,18 +587,6 @@ class LatentProbe:
         capture_attention: bool = False,
         token_layout: Mapping[str, Any] | None = None,
     ) -> None:
-        """
-        Token-level options (off by default; memory grows with N x T x D per layer):
-
-        - ``capture_token_layers``: ``"auto"`` (every hooked layer with a token/spatial axis) or
-          a list of layer names whose raw tokens are kept for spatial probes.
-        - ``capture_attention``: recompute per-head attention maps for every hooked block that
-          contains a supported attention module (HF ``query/key``, timm ``qkv``,
-          ``q_proj/k_proj``, ``nn.MultiheadAttention``). Per-head statistics are computed per
-          batch; only the first-query (CLS) rows are kept.
-        - ``token_layout``: {"num_prefix": int, "grid": [gh, gw]} (or per layer) when the token
-          count does not reveal it (non-square images, several views, extra tokens).
-        """
         self._torch = _import_torch()
         self.model = model
         self.pool = pool
@@ -559,15 +596,25 @@ class LatentProbe:
         self.capture_residuals = bool(capture_residuals)
         self.capture_output = bool(capture_output)
         self.output_name = str(output_name)
-        self.target_layers = discover_layers(
-            model,
-            layers=layers,
-            include_norms=include_norms,
-            max_auto_layers=max_auto_layers,
-        )
+        self.roles: dict[str, str] = {str(k): str(v) for k, v in (roles or {}).items()}
+        self._module_to_alias: dict[str, str] = {}
+        if taps:
+            mods, mod_map = resolve_named_taps(model, taps)
+            self.target_layers = mods
+            self._module_to_alias = mod_map
+        else:
+            self.target_layers = discover_layers(
+                model,
+                layers=layers,
+                include_norms=include_norms,
+                max_auto_layers=max_auto_layers,
+            )
         self.capture_token_layers = capture_token_layers
         self.capture_attention = bool(capture_attention)
         self.token_layout = dict(token_layout) if token_layout else None
+
+    def _alias_of(self, mod_name: str) -> str:
+        return self._module_to_alias.get(mod_name, mod_name)
 
     def model_info(self) -> dict[str, Any]:
         total_params = int(sum(p.numel() for p in self.model.parameters()))
@@ -578,7 +625,8 @@ class LatentProbe:
             "class": type(self.model).__name__,
             "total_params": total_params,
             "trainable_params": trainable_params,
-            "target_layers": list(self.target_layers),
+            "target_layers": [self._alias_of(l) for l in self.target_layers],
+            "roles": dict(self.roles),
             "pool": self.pool,
         }
 
@@ -762,56 +810,58 @@ class LatentProbe:
 
             return _bn_hook
 
-        if self.capture_attention:
-            from latentlab.attention import compute_attention, find_attention_modules
-            from latentlab.spatial import attention_head_stats
-
-            attn_map = find_attention_modules(self.model, self.target_layers, torch)
-
-            def make_attn_hook(block: str, kind: str):
-                def _attn_hook(mod: Any, args: tuple, kwargs: dict, _out: Any) -> None:
-                    probs = compute_attention(mod, kind, args, kwargs, torch)
-                    if probs is None:
-                        return
-                    arr = probs.detach().float().cpu().numpy()
-                    layout = _layout_from(self.token_layout, block, arr.shape[-1])
-                    st = attention_head_stats(arr, layout)
-                    st["layout"] = layout
-                    st["attention_module"] = attn_map[block][0]
-                    st["kind"] = kind
-                    attn_stats[block] = st
-                    attn_q0[block] = arr[:, :, 0, :].astype(np.float16)
-
-                return _attn_hook
-
-            for block, (mod_name, kind) in attn_map.items():
-                handles.append(
-                    named[mod_name].register_forward_hook(make_attn_hook(block, kind), with_kwargs=True)
-                )
-
-        target_set = set(self.target_layers)
-        for name in self.target_layers:
-            if name in named:
-                mod = named[name]
-                if not _is_batchnorm(mod, torch):
-                    # Also hook any inner BatchNorm (e.g. inside an MLP projector) so pre-BN collapse is visible
-                    for sub_name, sub_mod in mod.named_modules():
-                        if sub_name and _is_batchnorm(sub_mod, torch):
-                            full_sub = f"{name}.{sub_name}"
-                            if full_sub not in target_set:
-                                handles.append(
-                                    sub_mod.register_forward_hook(
-                                        make_inner_bn_hook(name, sub_name, sub_mod)
-                                    )
-                                )
-                handles.append(mod.register_forward_hook(make_hook(name, mod)))
-
         was_training = bool(self.model.training)
         grad_stats: dict[str, dict[str, Any]] = {}
         grad_meta: dict[str, Any] = {}
         loss_nodes: list[dict[str, Any]] = []
 
         try:
+            if self.capture_attention:
+                from latentlab.attention import compute_attention, find_attention_modules
+                from latentlab.spatial import attention_head_stats
+
+                attn_map = find_attention_modules(self.model, self.target_layers, torch)
+
+                def make_attn_hook(block: str, kind: str):
+                    out_label = self._alias_of(block)
+
+                    def _attn_hook(mod: Any, args: tuple, kwargs: dict, _out: Any) -> None:
+                        probs = compute_attention(mod, kind, args, kwargs, torch)
+                        if probs is None:
+                            return
+                        arr = probs.detach().float().cpu().numpy()
+                        layout = _layout_from(self.token_layout, out_label, arr.shape[-1])
+                        st = attention_head_stats(arr, layout)
+                        st["layout"] = layout
+                        st["attention_module"] = attn_map[block][0]
+                        st["kind"] = kind
+                        attn_stats[out_label] = st
+                        attn_q0[out_label] = arr[:, :, 0, :].astype(np.float16)
+
+                    return _attn_hook
+
+                for block, (mod_name, kind) in attn_map.items():
+                    handles.append(
+                        named[mod_name].register_forward_hook(make_attn_hook(block, kind), with_kwargs=True)
+                    )
+
+            target_set = set(self.target_layers)
+            for name in self.target_layers:
+                if name in named:
+                    mod = named[name]
+                    out_label = self._alias_of(name)
+                    if not _is_batchnorm(mod, torch):
+                        for sub_name, sub_mod in mod.named_modules():
+                            if sub_name and _is_batchnorm(sub_mod, torch):
+                                full_sub = f"{name}.{sub_name}"
+                                if full_sub not in target_set:
+                                    handles.append(
+                                        sub_mod.register_forward_hook(
+                                            make_inner_bn_hook(out_label, sub_name, sub_mod)
+                                        )
+                                    )
+                    handles.append(mod.register_forward_hook(make_hook(out_label, mod)))
+
             if self.eval_mode and was_training:
                 self.model.eval()
             device = self._model_device() if move_to_model_device else None
@@ -1123,12 +1173,20 @@ class LatentProbe:
         extract_inputs: Callable[[Any], Any] | None = None,
         scalars: Mapping[str, float] | None = None,
         ref_layer: str | None = None,
+        roles: Mapping[str, str] | None = None,
+        compute: str = "eager",
         metadata: Mapping[str, Sequence[Any]] | None = None,
         texts: Sequence[str] | None = None,
         images: Sequence[np.ndarray] | np.ndarray | None = None,
     ) -> dict[str, Any]:
         """One-line training-loop logger: captures internal embeddings, DAG topology & optional gradients."""
         if is_loader:
+            if losses_fn is not None:
+                warnings.warn(
+                    "losses_fn is ignored when is_loader=True; pass a single canary batch for gradient conflict.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             res = self.capture_loader(
                 batch_or_loader,
                 max_samples=max_samples,
@@ -1147,6 +1205,11 @@ class LatentProbe:
         if metadata is not None or texts is not None or images is not None:
             store.set_samples(n_samples, metadata=metadata, texts=texts, images=images)
 
+        merged_roles = dict(self.roles)
+        if roles:
+            merged_roles.update({str(k): str(v) for k, v in roles.items()})
+        effective_ref = ref_layer or merged_roles.get("latent") or merged_roles.get("post_proj")
+
         return store.log_step(
             step,
             res.activations,
@@ -1157,7 +1220,9 @@ class LatentProbe:
             grad_stats=res.grad_stats or None,
             grad_meta=res.grad_meta or None,
             scalars=scalars,
-            ref_layer=ref_layer,
+            ref_layer=effective_ref,
+            roles=merged_roles or None,
+            compute=compute,
             tokens=res.tokens or None,
             attention=res.attention_q0 or None,
             attention_stats=res.attention_stats or None,

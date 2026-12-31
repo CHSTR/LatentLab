@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
+import uuid
 
 import numpy as np
 from PIL import Image
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None
+
+from latentlab.schema.experiment import validate_roles
 from latentlab.metrics import (
     detect_anomalies,
     detect_group_column,
@@ -19,11 +28,106 @@ from latentlab.metrics import (
 )
 
 
+def _tmp_path(path: Path) -> Path:
+    suffix = f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    if path.suffix:
+        return path.with_name(path.name + suffix + path.suffix)
+    return path.with_name(path.name + suffix)
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def _atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = _tmp_path(path)
+    try:
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        _unlink_quietly(tmp)
+        raise
+
+
+def _atomic_savez(path: Path, payload: Mapping[str, np.ndarray], *, compressed: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_path(path)
+    try:
+        if compressed:
+            np.savez_compressed(tmp, **payload)
+        else:
+            np.savez(tmp, **payload)
+        os.replace(tmp, path)
+    except BaseException:
+        _unlink_quietly(tmp)
+        raise
+
+
+def _atomic_save_jpeg(pil: Image.Image, path: Path, *, quality: int = 84) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_path(path)
+    try:
+        pil.save(tmp, format="JPEG", quality=quality)
+        os.replace(tmp, path)
+    except BaseException:
+        _unlink_quietly(tmp)
+        raise
+
+
+_LOCAL_LOCKS: dict[str, threading.RLock] = {}
+_LOCAL_LOCKS_GUARD = threading.Lock()
+_LOCK_TLS = threading.local()
+
+
+def _get_local_lock(key: str) -> threading.RLock:
+    with _LOCAL_LOCKS_GUARD:
+        lock = _LOCAL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOCAL_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _exclusive_lock(local_lock: threading.RLock, lock_path: Path):
+    """Serialize access in-process (RLock) and across processes (flock when available)."""
+    with local_lock:
+        if fcntl is None:
+            yield
+            return
+        depths = getattr(_LOCK_TLS, "depths", None)
+        if depths is None:
+            depths = {}
+            _LOCK_TLS.depths = depths
+        key = str(lock_path)
+        depth = depths.get(key, 0)
+        if depth > 0:
+            depths[key] = depth + 1
+            try:
+                yield
+            finally:
+                depths[key] = depth
+            return
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        depths[key] = 1
+        try:
+            yield
+        finally:
+            depths.pop(key, None)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def _to_json_value(value: Any) -> Any:
@@ -93,35 +197,59 @@ class RunStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self.steps_dir = self.root / "steps"
         self.thumbs_dir = self.root / "thumbs"
+        self.dynamics_dir = self.root / "dynamics"
+        self.planning_dir = self.root / "planning"
         self.run_path = self.root / "run.json"
+        self.lock_path = self.root / ".run.lock"
+        self._local_lock = _get_local_lock(str(self.run_path))
 
-        if not self.run_path.exists():
-            meta = {
-                "version": self.VERSION,
-                "name": name or self.root.name,
-                "created_at": time.time(),
-                "updated_at": time.time(),
-                "model": model_info or {},
-                "num_samples": 0,
-                "has_images": False,
-                "has_texts": False,
-                "metadata_columns": [],
-                "metadata": {},
-                "texts": [],
-                "steps": [],
-            }
-            _atomic_write_json(self.run_path, meta)
-        elif name or model_info:
-            meta = self.read_meta()
-            if name:
-                meta["name"] = name
-            if model_info:
-                meta["model"] = {**meta.get("model", {}), **model_info}
-            meta["updated_at"] = time.time()
-            _atomic_write_json(self.run_path, meta)
+        with self._lock():
+            if not self.run_path.exists():
+                meta = {
+                    "version": self.VERSION,
+                    "name": name or self.root.name,
+                    "created_at": time.time(),
+                    "updated_at": time.time(),
+                    "model": model_info or {},
+                    "num_samples": 0,
+                    "has_images": False,
+                    "has_texts": False,
+                    "metadata_columns": [],
+                    "metadata": {},
+                    "texts": [],
+                    "steps": [],
+                    "roles": {},
+                    "dynamics_steps": [],
+                    "has_planning": False,
+                }
+                _atomic_write_json(self.run_path, meta)
+            elif name or model_info:
+                def _apply_init(m: dict[str, Any]) -> None:
+                    if name:
+                        m["name"] = name
+                    if model_info:
+                        m["model"] = {**m.get("model", {}), **model_info}
+
+                self._update_meta(_apply_init)
+
+    @contextmanager
+    def _lock(self):
+        with _exclusive_lock(self._local_lock, self.lock_path):
+            yield
 
     def read_meta(self) -> dict[str, Any]:
         return json.loads(self.run_path.read_text(encoding="utf-8"))
+
+    def _update_meta(self, mutator: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+        """Re-read run.json under lock, apply ``mutator`` to fresh state, write atomically."""
+        with self._lock():
+            meta = self.read_meta()
+            result = mutator(meta)
+            if isinstance(result, dict):
+                meta = result
+            meta["updated_at"] = time.time()
+            _atomic_write_json(self.run_path, meta)
+            return meta
 
     def set_samples(
         self,
@@ -136,8 +264,6 @@ class RunStore:
         n = int(num_samples)
         if n <= 0:
             raise ValueError("num_samples must be positive")
-        meta = self.read_meta()
-        meta["num_samples"] = n
 
         clean_metadata: dict[str, list[Any]] = {}
         if metadata is not None:
@@ -148,15 +274,12 @@ class RunStore:
                         f"Metadata column {col!r} has {len(seq)} entries, expected {n}"
                     )
                 clean_metadata[str(col)] = [_to_json_value(v) for v in seq]
-        meta["metadata"] = clean_metadata
-        meta["metadata_columns"] = list(clean_metadata.keys())
 
+        text_list: list[str] | None = None
         if texts is not None:
             text_list = [str(t) for t in texts]
             if len(text_list) != n:
                 raise ValueError(f"texts length {len(text_list)} != num_samples {n}")
-            meta["texts"] = text_list
-            meta["has_texts"] = True
 
         if images is not None:
             if len(images) != n:
@@ -166,11 +289,19 @@ class RunStore:
                 rgb = _normalize_image_uint8(images[idx])
                 pil = Image.fromarray(rgb, mode="RGB")
                 pil.thumbnail((thumb_size, thumb_size), Image.Resampling.BILINEAR)
-                pil.save(self.thumbs_dir / f"{idx:06d}.jpg", format="JPEG", quality=84)
-            meta["has_images"] = True
+                _atomic_save_jpeg(pil, self.thumbs_dir / f"{idx:06d}.jpg", quality=84)
 
-        meta["updated_at"] = time.time()
-        _atomic_write_json(self.run_path, meta)
+        def _apply_samples(meta: dict[str, Any]) -> None:
+            meta["num_samples"] = n
+            meta["metadata"] = clean_metadata
+            meta["metadata_columns"] = list(clean_metadata.keys())
+            if text_list is not None:
+                meta["texts"] = text_list
+                meta["has_texts"] = True
+            if images is not None:
+                meta["has_images"] = True
+
+        self._update_meta(_apply_samples)
 
     def _step_dir(self, step: int) -> Path:
         return self.steps_dir / f"step_{int(step):08d}"
@@ -181,25 +312,22 @@ class RunStore:
         Any environment: names are free ("agent", "block", "wall", "cube", ...). They are
         downsampled to each layer's patch grid for the attention-on-object diagnostics.
         """
-        meta = self.read_meta()
-        n = int(meta.get("num_samples") or 0)
-        payload: dict[str, np.ndarray] = {}
-        for name, m in masks.items():
-            arr = np.asarray(m)
-            if arr.ndim != 3:
-                raise ValueError(f"mask {name!r} must be [N, H, W], got {arr.shape}")
-            if n and arr.shape[0] != n:
-                raise ValueError(f"mask {name!r} has {arr.shape[0]} rows, expected {n}")
-            cov = arr.astype(np.float32)
-            if cov.max() > 1.0:
-                cov = cov / 255.0
-            payload[str(name)] = np.rint(np.clip(cov, 0.0, 1.0) * 255.0).astype(np.uint8)
-        tmp = self.root / f"masks.{os.getpid()}.tmp.npz"
-        np.savez_compressed(tmp, **payload)
-        os.replace(tmp, self.root / "masks.npz")
-        meta["masks"] = sorted(payload.keys())
-        meta["updated_at"] = time.time()
-        _atomic_write_json(self.run_path, meta)
+        with self._lock():
+            meta = self.read_meta()
+            n = int(meta.get("num_samples") or 0)
+            payload: dict[str, np.ndarray] = {}
+            for name, m in masks.items():
+                arr = np.asarray(m)
+                if arr.ndim != 3:
+                    raise ValueError(f"mask {name!r} must be [N, H, W], got {arr.shape}")
+                if n and arr.shape[0] != n:
+                    raise ValueError(f"mask {name!r} has {arr.shape[0]} rows, expected {n}")
+                cov = arr.astype(np.float32)
+                if cov.max() > 1.0:
+                    cov = cov / 255.0
+                payload[str(name)] = np.rint(np.clip(cov, 0.0, 1.0) * 255.0).astype(np.uint8)
+            _atomic_savez(self.root / "masks.npz", payload, compressed=True)
+            self._update_meta(lambda m: m.update({"masks": sorted(payload.keys())}))
 
     def load_masks(self) -> dict[str, np.ndarray]:
         """Object masks as float32 coverage in [0, 1] ({} if none were attached)."""
@@ -242,6 +370,8 @@ class RunStore:
         grad_meta: Mapping[str, Any] | None = None,
         scalars: Mapping[str, float] | None = None,
         ref_layer: str | None = None,
+        roles: Mapping[str, str] | None = None,
+        compute: str = "eager",
         compute_directional: bool = True,
         knn_k: int = 10,
         group_col: str | None = None,
@@ -300,51 +430,12 @@ class RunStore:
                 f"Run has {meta['num_samples']} samples, but step {step_id} logged {n_samples}"
             )
 
-        ref = ref_layer if (ref_layer and ref_layer in matrices) else order[-1]
-        metadata = meta.get("metadata") or {}
-        g_col = detect_group_column(metadata, group_col)
-        groups = metadata.get(g_col) if g_col else None
-        if groups is not None and len(groups) != n_samples:
-            groups, g_col = None, None
-        geometry = {
-            layer: layer_geometry(matrices[layer], groups=groups) for layer in order
-        }
-        cka = unbiased_cka_matrix(order, matrices)
-        ref_idx = order.index(ref)
-        cka_to_ref = [cka[i][ref_idx] for i in range(len(order))]
-
-        directional: dict[str, dict[str, Any]] = {}
-        neighborhoods: dict[str, dict[str, Any]] = {}
-        per_sample_hidden: dict[str, list[float]] = {}
-        per_sample_distortion: dict[str, list[float]] = {}
-
-        if compute_directional:
-            ref_mat = matrices[ref]
-            for layer in order:
-                if layer == ref:
-                    directional[layer] = {
-                        "r2_layer_to_ref": 1.0,
-                        "r2_ref_to_layer": 1.0,
-                        "hidden_variance_fraction": 0.0,
-                        "asymmetry": 0.0,
-                    }
-                    per_sample_hidden[layer] = [0.0] * n_samples
-                    neighborhoods[layer] = {
-                        "k": min(knn_k, max(0, n_samples - 2)),
-                        "metric": "cosine",
-                        "knn_overlap": 1.0 if n_samples >= 3 else None,
-                        "trustworthiness": 1.0 if n_samples >= 3 else None,
-                        "continuity": 1.0 if n_samples >= 3 else None,
-                    }
-                    per_sample_distortion[layer] = [0.0] * n_samples
-                else:
-                    d_res = directional_analysis(matrices[layer], ref_mat, groups=groups)
-                    per_sample_hidden[layer] = d_res.pop("per_sample_hidden_error")
-                    directional[layer] = d_res
-
-                    nb_res = neighborhood_preservation(matrices[layer], ref_mat, k=knn_k)
-                    per_sample_distortion[layer] = nb_res.pop("per_sample_distortion")
-                    neighborhoods[layer] = nb_res
+        if compute not in ("eager", "deferred"):
+            raise ValueError(f"compute must be 'eager' or 'deferred', got {compute!r}")
+        clean_roles = validate_roles(roles, order)
+        ref = ref_layer if (ref_layer and ref_layer in matrices) else (
+            clean_roles.get("latent") or clean_roles.get("post_proj") or order[-1]
+        )
 
         clean_hooks: dict[str, dict[str, Any]] = {}
         if hook_stats:
@@ -363,7 +454,6 @@ class RunStore:
             {str(k): _to_json_value(v) for k, v in grad_meta.items()} if grad_meta else {}
         )
 
-        # Build semantic topology graph (uses captured DAG, user-provided edges, or sequential fallback)
         if graph is not None and isinstance(graph, Mapping) and graph.get("nodes"):
             clean_graph: dict[str, Any] = {
                 "nodes": [dict(n) for n in graph.get("nodes", [])],
@@ -423,22 +513,10 @@ class RunStore:
                 g_edges.append({"source": ref, "target": "__loss_reg__", "kind": "loss_reg"})
             clean_graph = {"nodes": g_nodes, "edges": g_edges}
 
-        anomalies = detect_anomalies(
-            order,
-            geometry,
-            directional,
-            hook_stats=clean_hooks,
-            grad_stats=clean_grads or None,
-            ref_layer=ref,
-        )
-
         step_dir = self._step_dir(step_id)
         step_dir.mkdir(parents=True, exist_ok=True)
-        # Save activations cleanly using safe positional keys plus mapping inside summary
         npz_payload = {f"layer_{i}": matrices[name] for i, name in enumerate(order)}
-        tmp_npz = step_dir / f"activations.{os.getpid()}.tmp.npz"
-        np.savez(tmp_npz, **npz_payload)
-        os.replace(tmp_npz, step_dir / "activations.npz")
+        _atomic_savez(step_dir / "activations.npz", npz_payload)
 
         has_token_maps: list[str] = []
         if token_maps:
@@ -450,9 +528,7 @@ class RunStore:
                         t_payload[f"layer_{i}"] = arr
                         has_token_maps.append(name)
             if t_payload:
-                tmp_tm = step_dir / f"token_maps.{os.getpid()}.tmp.npz"
-                np.savez(tmp_tm, **t_payload)
-                os.replace(tmp_tm, step_dir / "token_maps.npz")
+                _atomic_savez(step_dir / "token_maps.npz", t_payload)
 
         token_layers_info, attention_layers_info, token_keys = self._save_token_level(
             step_dir,
@@ -465,22 +541,15 @@ class RunStore:
             token_pca_dims=token_pca_dims,
         )
 
-        summary = {
+        capture_manifest = {
             "step": step_id,
             "timestamp": time.time(),
             "num_samples": n_samples,
             "layers": order,
             "layer_keys": {name: f"layer_{i}" for i, name in enumerate(order)},
             "ref_layer": ref,
-            "cv_group_col": g_col,
+            "roles": clean_roles,
             "scalars": {str(k): _to_json_value(v) for k, v in (scalars or {}).items()},
-            "geometry": geometry,
-            "directional_vs_ref": directional,
-            "neighborhoods_vs_ref": neighborhoods,
-            "per_sample_hidden_error": per_sample_hidden,
-            "per_sample_distortion": per_sample_distortion,
-            "cka_to_ref": cka_to_ref,
-            "cka_matrix": cka,
             "hook_stats": clean_hooks,
             "graph": clean_graph,
             "gradients": clean_grads,
@@ -489,16 +558,321 @@ class RunStore:
             "token_layers": token_layers_info,
             "attention_layers": attention_layers_info,
             "token_keys": token_keys,
+            "compute_directional": bool(compute_directional),
+            "knn_k": int(knn_k),
+            "group_col": group_col,
+        }
+
+        def _record_step(fresh_meta: dict[str, Any]) -> None:
+            if int(fresh_meta.get("num_samples") or 0) == 0:
+                fresh_meta["num_samples"] = n_samples
+            existing_steps = {int(s) for s in fresh_meta.get("steps", [])}
+            existing_steps.add(step_id)
+            fresh_meta["steps"] = sorted(existing_steps)
+            if clean_roles:
+                fresh_meta["roles"] = {**dict(fresh_meta.get("roles") or {}), **clean_roles}
+
+        if compute == "deferred":
+            _atomic_write_json(step_dir / "capture.json", capture_manifest)
+            _unlink_quietly(step_dir / "summary.json")
+            self._update_meta(_record_step)
+            return {
+                "step": step_id,
+                "status": "deferred",
+                "num_samples": n_samples,
+                "layers": order,
+                "ref_layer": ref,
+                "roles": clean_roles,
+            }
+
+        summary = self._compute_step_summary(matrices=matrices, manifest=capture_manifest, meta=meta)
+        _atomic_write_json(step_dir / "summary.json", summary)
+        _unlink_quietly(step_dir / "capture.json")
+        self._update_meta(_record_step)
+        return summary
+
+    def _compute_step_summary(
+        self,
+        *,
+        matrices: Mapping[str, np.ndarray],
+        manifest: Mapping[str, Any],
+        meta: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        order = list(manifest["layers"])
+        ref = str(manifest["ref_layer"])
+        n_samples = int(manifest["num_samples"])
+        metadata = meta.get("metadata") or {}
+        g_col = detect_group_column(metadata, manifest.get("group_col"))
+        groups = metadata.get(g_col) if g_col else None
+        if groups is not None and len(groups) != n_samples:
+            groups, g_col = None, None
+
+        geometry = {
+            layer: layer_geometry(matrices[layer], groups=groups) for layer in order
+        }
+        cka = unbiased_cka_matrix(order, matrices)
+        ref_idx = order.index(ref)
+        cka_to_ref = [cka[i][ref_idx] for i in range(len(order))]
+
+        directional: dict[str, dict[str, Any]] = {}
+        neighborhoods: dict[str, dict[str, Any]] = {}
+        per_sample_hidden: dict[str, list[float]] = {}
+        per_sample_distortion: dict[str, list[float]] = {}
+
+        if manifest.get("compute_directional", True):
+            ref_mat = matrices[ref]
+            knn_k = int(manifest.get("knn_k", 10))
+            for layer in order:
+                if layer == ref:
+                    directional[layer] = {
+                        "r2_layer_to_ref": 1.0,
+                        "r2_ref_to_layer": 1.0,
+                        "hidden_variance_fraction": 0.0,
+                        "asymmetry": 0.0,
+                    }
+                    per_sample_hidden[layer] = [0.0] * n_samples
+                    neighborhoods[layer] = {
+                        "k": min(knn_k, max(0, n_samples - 2)),
+                        "metric": "cosine",
+                        "knn_overlap": 1.0 if n_samples >= 3 else None,
+                        "trustworthiness": 1.0 if n_samples >= 3 else None,
+                        "continuity": 1.0 if n_samples >= 3 else None,
+                    }
+                    per_sample_distortion[layer] = [0.0] * n_samples
+                else:
+                    d_res = directional_analysis(matrices[layer], ref_mat, groups=groups)
+                    per_sample_hidden[layer] = d_res.pop("per_sample_hidden_error")
+                    directional[layer] = d_res
+
+                    nb_res = neighborhood_preservation(matrices[layer], ref_mat, k=knn_k)
+                    per_sample_distortion[layer] = nb_res.pop("per_sample_distortion")
+                    neighborhoods[layer] = nb_res
+
+        clean_hooks = manifest.get("hook_stats") or {}
+        clean_grads = manifest.get("gradients") or {}
+        anomalies = detect_anomalies(
+            order,
+            geometry,
+            directional,
+            hook_stats=clean_hooks,
+            grad_stats=clean_grads or None,
+            ref_layer=ref,
+        )
+
+        return {
+            "step": int(manifest["step"]),
+            "timestamp": manifest.get("timestamp", time.time()),
+            "num_samples": n_samples,
+            "layers": order,
+            "layer_keys": dict(manifest["layer_keys"]),
+            "ref_layer": ref,
+            "roles": dict(manifest.get("roles") or {}),
+            "cv_group_col": g_col,
+            "scalars": dict(manifest.get("scalars") or {}),
+            "geometry": geometry,
+            "directional_vs_ref": directional,
+            "neighborhoods_vs_ref": neighborhoods,
+            "per_sample_hidden_error": per_sample_hidden,
+            "per_sample_distortion": per_sample_distortion,
+            "cka_to_ref": cka_to_ref,
+            "cka_matrix": cka,
+            "hook_stats": clean_hooks,
+            "graph": manifest.get("graph") or {"nodes": [], "edges": []},
+            "gradients": clean_grads,
+            "grad_meta": manifest.get("grad_meta") or {},
+            "token_map_layers": list(manifest.get("token_map_layers") or []),
+            "token_layers": dict(manifest.get("token_layers") or {}),
+            "attention_layers": dict(manifest.get("attention_layers") or {}),
+            "token_keys": dict(manifest.get("token_keys") or {}),
             "anomalies": anomalies,
         }
-        _atomic_write_json(step_dir / "summary.json", summary)
 
-        existing_steps = set(int(s) for s in meta.get("steps", []))
-        existing_steps.add(step_id)
-        meta["steps"] = sorted(existing_steps)
-        meta["updated_at"] = time.time()
-        _atomic_write_json(self.run_path, meta)
+    def analyze_step(self, step: int, *, force: bool = False) -> dict[str, Any]:
+        """Compute and cache summary.json for a deferred (or existing) step."""
+        step_id = int(step)
+        step_dir = self._step_dir(step_id)
+        summary_path = step_dir / "summary.json"
+        capture_path = step_dir / "capture.json"
+        act_path = step_dir / "activations.npz"
+
+        if summary_path.exists() and not force:
+            return json.loads(summary_path.read_text(encoding="utf-8"))
+        if not act_path.exists():
+            raise KeyError(f"Step {step_id} has no activations.npz in {self.root}")
+
+        if capture_path.exists():
+            manifest = json.loads(capture_path.read_text(encoding="utf-8"))
+        elif summary_path.exists():
+            manifest = json.loads(summary_path.read_text(encoding="utf-8"))
+        else:
+            raise KeyError(f"Step {step_id} missing capture.json / summary.json in {self.root}")
+
+        meta = self.read_meta()
+        key_map: dict[str, str] = manifest["layer_keys"]
+        matrices: dict[str, np.ndarray] = {}
+        with np.load(act_path, allow_pickle=False) as archive:
+            for layer in manifest["layers"]:
+                matrices[layer] = np.asarray(archive[key_map[layer]], dtype=np.float32)
+
+        summary = self._compute_step_summary(matrices=matrices, manifest=manifest, meta=meta)
+        with self._lock():
+            _atomic_write_json(summary_path, summary)
+            _unlink_quietly(capture_path)
         return summary
+
+    def analyze_all(self, *, force: bool = False) -> list[int]:
+        """Materialize cached summaries for all deferred steps and dynamics rollouts."""
+        analyzed: list[int] = []
+        for s in self.list_steps():
+            step_dir = self._step_dir(s)
+            if force or (not (step_dir / "summary.json").exists() and (step_dir / "capture.json").exists()):
+                self.analyze_step(s, force=force)
+                analyzed.append(s)
+        for ds in self.list_dynamics_steps():
+            d_dir = self.dynamics_dir / f"step_{int(ds):08d}"
+            if force or (not (d_dir / "summary.json").exists() and (d_dir / "rollout.npz").exists()):
+                self.analyze_dynamics(ds, force=force)
+        return analyzed
+
+    # -------------------- Dynamics rollout storage (Option A) --------------------
+
+    def log_rollouts(
+        self,
+        step: int,
+        z_real: np.ndarray,
+        z_pred: np.ndarray,
+        *,
+        actions: np.ndarray | None = None,
+        z_counterfactual: np.ndarray | None = None,
+        states: Mapping[str, np.ndarray] | None = None,
+        episode_ids: np.ndarray | None = None,
+        task: str = "default",
+        compute: str = "deferred",
+    ) -> dict[str, Any]:
+        """Persist open-loop rollout tensors; computes dynamics summary eagerly or lazily."""
+        if compute not in ("eager", "deferred"):
+            raise ValueError(f"compute must be 'eager' or 'deferred', got {compute!r}")
+        step_id = int(step)
+        d_dir = self.dynamics_dir / f"step_{step_id:08d}"
+        d_dir.mkdir(parents=True, exist_ok=True)
+
+        payload: dict[str, np.ndarray] = {
+            "z_real": np.ascontiguousarray(np.asarray(z_real, dtype=np.float32)),
+            "z_pred": np.ascontiguousarray(np.asarray(z_pred, dtype=np.float32)),
+        }
+        if actions is not None:
+            payload["actions"] = np.ascontiguousarray(np.asarray(actions, dtype=np.float32))
+        if z_counterfactual is not None:
+            payload["z_counterfactual"] = np.ascontiguousarray(
+                np.asarray(z_counterfactual, dtype=np.float32)
+            )
+        if episode_ids is not None:
+            payload["episode_ids"] = np.asarray(episode_ids)
+        state_keys: list[str] = []
+        if states:
+            for i, (k, arr) in enumerate(states.items()):
+                sk = f"state_{i}"
+                payload[sk] = np.ascontiguousarray(np.asarray(arr, dtype=np.float32))
+                state_keys.append(str(k))
+
+        _atomic_savez(d_dir / "rollout.npz", payload)
+        meta_doc = {
+            "step": step_id,
+            "task": str(task),
+            "timestamp": time.time(),
+            "state_keys": state_keys,
+            "has_actions": actions is not None,
+            "has_counterfactual": z_counterfactual is not None,
+        }
+        _atomic_write_json(d_dir / "meta.json", meta_doc)
+        _unlink_quietly(d_dir / "summary.json")
+
+        def _rec(m: dict[str, Any]) -> None:
+            existing = {int(s) for s in m.get("dynamics_steps", [])}
+            existing.add(step_id)
+            m["dynamics_steps"] = sorted(existing)
+
+        self._update_meta(_rec)
+        if compute == "eager":
+            return self.analyze_dynamics(step_id, force=True)
+        return {"step": step_id, "task": str(task), "status": "deferred"}
+
+    def list_dynamics_steps(self) -> list[int]:
+        if not self.run_path.exists():
+            return []
+        meta = self.read_meta()
+        steps = [int(s) for s in meta.get("dynamics_steps", [])]
+        if not steps and self.dynamics_dir.exists():
+            for p in sorted(self.dynamics_dir.glob("step_*")):
+                if (p / "rollout.npz").exists() or (p / "summary.json").exists():
+                    try:
+                        steps.append(int(p.name.split("_", 1)[1]))
+                    except ValueError:
+                        pass
+        return sorted(set(steps))
+
+    def analyze_dynamics(self, step: int, *, force: bool = False) -> dict[str, Any]:
+        """Compute and cache World-Model dynamics summary for a logged rollout step."""
+        from latentlab.metrics.dynamics import summarize_dynamics
+
+        step_id = int(step)
+        d_dir = self.dynamics_dir / f"step_{step_id:08d}"
+        summary_path = d_dir / "summary.json"
+        if summary_path.exists() and not force:
+            return json.loads(summary_path.read_text(encoding="utf-8"))
+        npz_path = d_dir / "rollout.npz"
+        meta_path = d_dir / "meta.json"
+        if not npz_path.exists():
+            raise KeyError(f"Dynamics rollout for step {step_id} not found in {self.root}")
+        d_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        with np.load(npz_path, allow_pickle=False) as arc:
+            z_real = np.asarray(arc["z_real"], dtype=np.float32)
+            z_pred = np.asarray(arc["z_pred"], dtype=np.float32)
+            z_cf = np.asarray(arc["z_counterfactual"], dtype=np.float32) if "z_counterfactual" in arc.files else None
+            ep_ids = np.asarray(arc["episode_ids"]) if "episode_ids" in arc.files else None
+            states: dict[str, np.ndarray] = {}
+            for i, k in enumerate(d_meta.get("state_keys", [])):
+                sk = f"state_{i}"
+                if sk in arc.files:
+                    states[k] = np.asarray(arc[sk], dtype=np.float32)
+        summary = summarize_dynamics(
+            z_real,
+            z_pred,
+            z_counterfactual=z_cf,
+            states=states or None,
+            episode_ids=ep_ids,
+        )
+        summary["step"] = step_id
+        summary["task"] = d_meta.get("task", "default")
+        with self._lock():
+            _atomic_write_json(summary_path, summary)
+        return summary
+
+    def read_dynamics_summary(self, step: int | None = None) -> dict[str, Any]:
+        steps = self.list_dynamics_steps()
+        if not steps:
+            raise KeyError(f"No dynamics rollouts found in {self.root}")
+        target = int(step) if step is not None else steps[-1]
+        return self.analyze_dynamics(target, force=False)
+
+    def load_rollout_arrays(self, step: int | None = None) -> dict[str, Any]:
+        """Load a rollout.npz as aligned windowed arrays (z_anchor, z_true_h, z_pred_h, ...)."""
+        from latentlab.schema.dynamics import normalize_rollout_arrays
+
+        steps = self.list_dynamics_steps()
+        if not steps:
+            raise KeyError(f"No dynamics rollouts found in {self.root}")
+        target = int(step) if step is not None else steps[-1]
+        npz_path = self.dynamics_dir / f"step_{target:08d}" / "rollout.npz"
+        if not npz_path.exists():
+            raise KeyError(f"Dynamics rollout for step {target} not found in {self.root}")
+        with np.load(npz_path, allow_pickle=False) as arc:
+            z_real = np.asarray(arc["z_real"], dtype=np.float32)
+            z_pred = np.asarray(arc["z_pred"], dtype=np.float32)
+            ep_ids = np.asarray(arc["episode_ids"]) if "episode_ids" in arc.files else None
+        norm = normalize_rollout_arrays(z_real, z_pred, episode_ids=ep_ids)
+        norm["step"] = target
+        return norm
 
     @staticmethod
     def _layout_for(token_layout: Mapping[str, Any] | None, layer: str, num_tokens: int) -> dict[str, Any]:
@@ -561,9 +935,7 @@ class RunStore:
                     "layout": layout,
                 }
             if payload:
-                tmp = step_dir / f"tokens.{os.getpid()}.tmp.npz"
-                np.savez(tmp, **payload)
-                os.replace(tmp, step_dir / "tokens.npz")
+                _atomic_savez(step_dir / "tokens.npz", payload)
         if attention or attention_stats:
             payload = {}
             for layer in [*(attention or {}), *(attention_stats or {})]:
@@ -589,9 +961,7 @@ class RunStore:
                         info["layout"] = attention_stats[layer]["layout"]
                 att_info[layer] = info
             if payload:
-                tmp = step_dir / f"attention.{os.getpid()}.tmp.npz"
-                np.savez(tmp, **payload)
-                os.replace(tmp, step_dir / "attention.npz")
+                _atomic_savez(step_dir / "attention.npz", payload)
         used = set(tok_info) | set(att_info)
         return tok_info, att_info, {k: v for k, v in key_of.items() if k in used}
 
@@ -624,10 +994,13 @@ class RunStore:
         return [int(s) for s in meta.get("steps", [])]
 
     def read_step_summary(self, step: int) -> dict[str, Any]:
-        path = self._step_dir(step) / "summary.json"
-        if not path.exists():
-            raise KeyError(f"Step {step} not found in {self.root}")
-        return json.loads(path.read_text(encoding="utf-8"))
+        step_dir = self._step_dir(step)
+        path = step_dir / "summary.json"
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        if (step_dir / "capture.json").exists() and (step_dir / "activations.npz").exists():
+            return self.analyze_step(step)
+        raise KeyError(f"Step {step} not found in {self.root}")
 
     def load_activations(
         self, step: int, layers: Sequence[str] | None = None
@@ -667,9 +1040,30 @@ class RunStore:
         """Aggregate lightweight (step x layer) matrices across all logged training steps."""
         steps = self.list_steps()
         if not steps:
-            return {"steps": [], "layers": [], "metrics": {}, "scalars": {}}
-        summaries = [self.read_step_summary(s) for s in steps]
-        # Use layers from the latest step as canonical column axis
+            return {"steps": [], "layers": [], "metrics": {}, "scalars": {}, "skipped_steps": []}
+        valid_steps: list[int] = []
+        skipped_steps: list[int] = []
+        summaries: list[dict[str, Any]] = []
+        for s in steps:
+            try:
+                summary = self.read_step_summary(s)
+                if not isinstance(summary, dict) or "layers" not in summary:
+                    raise KeyError(f"Step {s} summary missing 'layers'")
+            except (FileNotFoundError, KeyError, json.JSONDecodeError, OSError):
+                skipped_steps.append(int(s))
+                continue
+            valid_steps.append(int(s))
+            summaries.append(summary)
+        if not summaries:
+            return {
+                "steps": [],
+                "layers": [],
+                "metrics": {},
+                "scalars": {},
+                "skipped_steps": skipped_steps,
+            }
+        steps = valid_steps
+        # Use layers from the latest valid step as canonical column axis
         layers = list(summaries[-1]["layers"])
         metric_names = [
             "effective_rank",
@@ -755,4 +1149,5 @@ class RunStore:
             "scalars": scalar_series,
             "has_gradients": has_gradients,
             "anomaly_counts": [len(s.get("anomalies") or []) for s in summaries],
+            "skipped_steps": skipped_steps,
         }

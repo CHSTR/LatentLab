@@ -1,6 +1,7 @@
 """Tests for PlanningStore and /api/planning/* endpoints (v2 Guarded Flow+V and v1 legacy)."""
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 import threading
@@ -10,7 +11,8 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from latentlab.planning import PlanningStore, make_ghost_overlay
+from latentlab.metrics.attribution import attribute_planner_failures
+from latentlab.planning import MultiPlanningStore, PlanningStore, make_ghost_overlay
 from latentlab.server import create_server
 
 
@@ -300,6 +302,88 @@ def test_planning_store_v2_and_gif_export(tmp_path):
         store.load_pca("../escape")
 
 
+def test_export_gif_concurrent_threads(tmp_path):
+    bundle = _make_v2_bundle(tmp_path / "planning_runs")
+    store = PlanningStore(bundle)
+    results: list[tuple[bytes, str] | None] = [None, None, None]
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            opts = {
+                "task": "pusht",
+                "bench": "same_ep_offset50",
+                "ep_idx": 0,
+                "planner_a": "guarded_flow_v",
+                "pca_dims": 3 if idx == 1 else 2,
+                "compare": idx == 1,
+                "planner_b": "cem" if idx == 1 else None,
+                "show_ghost": True,
+                "show_latent_map": True,
+                "show_charts": True,
+            }
+            results[idx] = store.export_gif(opts)
+        except BaseException as exc:  # noqa: BLE001 - collected and asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, f"Concurrent export_gif failed: {errors!r}"
+    for res in results:
+        assert res is not None
+        gif_bytes, _fname = res
+        assert gif_bytes[:6] in (b"GIF87a", b"GIF89a")
+        with Image.open(io.BytesIO(gif_bytes)) as im:
+            assert im.format == "GIF"
+            assert getattr(im, "n_frames", 1) >= 2
+
+
+def test_multi_planning_store_caches_index_and_invalidates(tmp_path, monkeypatch):
+    b_base = _make_v2_bundle(tmp_path / "base" / "planning_runs")
+    b_slow = _make_v2_bundle(tmp_path / "work_slow_svreg" / "planning_runs")
+
+    calls = {"count": 0}
+    orig_catalog = PlanningStore.catalog
+
+    def counting_catalog(self):
+        calls["count"] += 1
+        return orig_catalog(self)
+
+    monkeypatch.setattr(PlanningStore, "catalog", counting_catalog)
+
+    store = MultiPlanningStore([("LeWM + SADL", b_base), (None, b_slow)])
+
+    cat1 = store.catalog()
+    assert calls["count"] == 2  # one catalog read per mounted store on first build
+    cat2 = store.catalog()
+    assert cat2["tasks"] == cat1["tasks"]
+    assert calls["count"] == 2  # served from cache, no JSON re-read
+
+    tid = cat2["tasks"][0]["id"]
+    ep = store.load_episode(tid, "same_ep_offset50", 0, "guarded_flow_v")
+    assert ep["task"] == tid
+    assert store.frame_bytes(tid, "b1_ep0_goal.jpg")[:2] == b"\xff\xd8"
+    assert calls["count"] == 2  # _resolve() also uses the cached index
+
+    # Modify index.json on disk; the cache must invalidate automatically.
+    idx_path = b_base / "index.json"
+    doc = json.loads(idx_path.read_text(encoding="utf-8"))
+    doc["tasks"][0]["label"] = "PushT (LeWM + SADL) Updated"
+    idx_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+    cat3 = store.catalog()
+    assert calls["count"] == 4  # full index rebuild re-reads each mounted index.json
+    assert any("Updated" in t["label"] for t in cat3["tasks"])
+
+    # Cache is warm again after the rebuild.
+    assert store.catalog()["tasks"] == cat3["tasks"]
+    assert calls["count"] == 4
+
+
 def test_planning_only_http_server(tmp_path):
     bundle = _make_v2_bundle(tmp_path / "planning_runs")
     server, _ = create_server(planning_dir=bundle, host="127.0.0.1", port=0)
@@ -387,3 +471,168 @@ def test_multi_planning_store_merges_and_isolates_bundles(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_planning_store_retrieve_trajectory_steps(tmp_path):
+    bundle = _make_v2_bundle(tmp_path / "planning_runs")
+    store = PlanningStore(bundle)
+
+    steps = store.retrieve_trajectory_steps("pusht", [[0.0, 0.0, 0.0], [0.6, 0.3, 0.1]])
+    assert [s["step"] for s in steps] == [0, 1]
+    assert steps[0]["img"] == "b1_ep0_t0_real.jpg"
+    assert steps[0]["t"] == 0 and steps[0]["ep_idx"] == 0
+    assert steps[0]["bench"] == "same_ep_offset50"
+    assert steps[0]["dist"] == pytest.approx(0.0, abs=1e-4)
+    assert steps[0]["sim"] == pytest.approx(1.0, abs=1e-3)
+    assert steps[1]["img"] == "b1_ep0_t5_real.jpg"
+    assert steps[1]["t"] == 5
+    assert steps[1]["sim"] == pytest.approx(1.0, abs=1e-3)
+
+    # 2D points are padded with z=0.0
+    steps_2d = store.retrieve_trajectory_steps("pusht", [[0.0, 0.0]])
+    assert len(steps_2d) == 1
+    assert steps_2d[0]["img"] == "b1_ep0_t0_real.jpg"
+
+    # Empty query returns empty list, invalid task is rejected
+    assert store.retrieve_trajectory_steps("pusht", []) == []
+    with pytest.raises(ValueError):
+        store.retrieve_trajectory_steps("../escape", [[0.0, 0.0, 0.0]])
+
+
+def _post_json(url: str, payload: dict) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req) as resp:
+        assert resp.status == 200
+        return json.loads(resp.read())
+
+
+def test_planning_retrieve_steps_http_single_and_multi(tmp_path):
+    b_base = _make_v2_bundle(tmp_path / "base" / "planning_runs")
+    b_slow = _make_v2_bundle(tmp_path / "work_slow_svreg" / "planning_runs")
+
+    # Single PlanningStore HTTP server
+    single_server, _ = create_server(planning_dir=b_base, host="127.0.0.1", port=0)
+    single_port = single_server.server_address[1]
+    single_thread = threading.Thread(target=single_server.serve_forever, daemon=True)
+    single_thread.start()
+    try:
+        resp = _post_json(
+            f"http://127.0.0.1:{single_port}/api/planning/retrieve_steps",
+            {"task": "pusht", "pts": [[0.6, 0.3, 0.1], [0.0, 0.0]]},
+        )
+        assert resp["task"] == "pusht"
+        assert [s["img"] for s in resp["steps"]] == [
+            "b1_ep0_t5_real.jpg",
+            "b1_ep0_t0_real.jpg",
+        ]
+        assert [s["step"] for s in resp["steps"]] == [0, 1]
+        assert resp["steps"][0]["sim"] == pytest.approx(1.0, abs=1e-3)
+    finally:
+        single_server.shutdown()
+        single_server.server_close()
+
+    # MultiPlanningStore HTTP server: both virtual tasks resolve to their own bank
+    multi_server, _ = create_server(
+        planning_dir=[f"LeWM + SADL={b_base}", str(b_slow)],
+        host="127.0.0.1",
+        port=0,
+    )
+    multi_port = multi_server.server_address[1]
+    multi_thread = threading.Thread(target=multi_server.serve_forever, daemon=True)
+    multi_thread.start()
+    try:
+        base = f"http://127.0.0.1:{multi_port}"
+        cat = json.loads(urllib.request.urlopen(f"{base}/api/planning/catalog").read())
+        assert len(cat["tasks"]) == 2
+        for t in cat["tasks"]:
+            tid = t["id"]
+            resp = _post_json(
+                f"{base}/api/planning/retrieve_steps",
+                {"task": tid, "pts": [[0.0, 0.0, 0.0], [0.6, 0.3, 0.1]]},
+            )
+            assert resp["task"] == tid
+            steps = resp["steps"]
+            assert len(steps) == 2
+            assert steps[0]["img"] == "b1_ep0_t0_real.jpg"
+            assert steps[0]["t"] == 0 and steps[0]["ep_idx"] == 0
+            assert steps[1]["img"] == "b1_ep0_t5_real.jpg"
+            jpg = urllib.request.urlopen(f"{base}/api/planning/frame/{tid}/{steps[0]['img']}").read()
+            assert jpg[:2] == b"\xff\xd8"
+
+        # MultiPlanningStore delegate direct call
+        cat_direct = MultiPlanningStore([("LeWM + SADL", b_base), (None, b_slow)]).catalog()
+        mstore = MultiPlanningStore([("LeWM + SADL", b_base), (None, b_slow)])
+        for t in cat_direct["tasks"]:
+            steps = mstore.retrieve_trajectory_steps(t["id"], [[0.0, 0.0, 0.0]])
+            assert steps[0]["img"] == "b1_ep0_t0_real.jpg"
+    finally:
+        multi_server.shutdown()
+        multi_server.server_close()
+
+
+def test_attribution_extracts_v2_fan_goal_and_drift():
+    ep = {
+        "version": 2,
+        "schema": "guarded_flow_v",
+        "task": "pusht",
+        "bench": "same_ep_offset50",
+        "ep_idx": 0,
+        "planner": "guarded_flow_v",
+        "success": False,
+        "goal_pca": [0.0, 0.0, 0.0],
+        "plans": {
+            "p1": {
+                "fan": [
+                    {
+                        "pts": [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                        "cost": 0.5,
+                        "winner": True,
+                    },
+                    {
+                        "pts": [[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.5, 0.0, 0.0]],
+                        "cost": 1.0,
+                        "winner": False,
+                    },
+                    {
+                        "pts": [[0.0, 0.0, 0.0], [0.05, 0.0, 0.0], [0.1, 0.0, 0.0]],
+                        "cost": 2.0,
+                        "winner": False,
+                    },
+                ]
+            }
+        },
+        "frames": [
+            {
+                "t": 0,
+                "plan_id": "p1",
+                "is_replan": True,
+                "z_real_pca": [1.5, 0.0, 0.0],
+                "z_imag_pca": [1.5, 0.0, 0.0],
+                "drift_l2": 0.05,
+            },
+            {
+                "t": 1,
+                "plan_id": "p1",
+                "is_replan": False,
+                "z_real_pca": [0.5, 0.0, 0.0],
+                "z_imag_pca": [0.5, 0.0, 0.0],
+                "drift_l2": 0.05,
+            },
+        ],
+    }
+    res = attribute_planner_failures([ep])
+    assert res["num_failed"] == 1
+    out = res["episodes"][0]
+    # Fan candidates compared against goal_pca, cost negated to score
+    assert out["score_goal_spearman"] == pytest.approx(-1.0)
+    assert out["misrank_rate"] == pytest.approx(1.0)
+    # drift_l2 normalized by the PCA trajectory spread (0.05 / 0.5 = 0.1)
+    assert out["mean_drift_norm"] == pytest.approx(0.1)
+    assert out["axis_scores"]["value_cost"] == pytest.approx(1.0)
+    assert out["primary_cause"] == "value_cost"
+    assert res["dominant_axis"] == "value_cost"

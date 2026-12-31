@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "latentlab"
-version = "0.2.1"
-description = "Universal representation observatory for inspecting internal encoder embeddings offline and during training."
+version = "1.0.0"
+description = "Universal latent observatory for deep learning encoders, world-model dynamics, and planners."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -26,7 +26,14 @@ latentlab = "latentlab.cli:main"
 include = ["latentlab*"]
 
 [tool.setuptools.package-data]
-latentlab = ["web/*", "web/vendor/*"]
+latentlab = [
+    "web/*",
+    "web/vendor/*",
+    "web/styles/*",
+    "web/core/*",
+    "web/charts/*",
+    "web/views/*",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
